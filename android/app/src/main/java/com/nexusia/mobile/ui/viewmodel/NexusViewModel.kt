@@ -373,17 +373,32 @@ class NexusViewModel(
             }
             val jobs = restClient.getJobs(url, token, limit = 50)
             val queue = runCatching { restClient.getQueue(url, token) }.getOrDefault(_uiState.value.queueState)
+            val convId = _uiState.value.activeConversationId
             val hadActive = _uiState.value.activeConversationJob != null
+            val hasActiveForConv = !convId.isNullOrBlank() && jobs.any {
+                it.conversationId == convId && (it.isRunningNow || it.isQueued)
+            }
+            val latestTerminalJobForConv = if (!convId.isNullOrBlank()) {
+                jobs.firstOrNull { it.conversationId == convId && !it.isActive }
+            } else {
+                null
+            }
+            val missingAssistantReply = latestTerminalJobForConv != null &&
+                latestTerminalJobForConv.status == "completed" &&
+                _uiState.value.messages.none { it.role == "assistant" && it.jobId == latestTerminalJobForConv.id }
+            val staleBusyLabel = !hasActiveForConv && _uiState.value.liveActivityLabel.isNotBlank()
+
             _uiState.update {
                 it.copy(
                     bridgeStatus = status,
                     pendingApprovals = approvals,
                     jobs = jobs,
                     queueState = queue,
+                    liveActivityLabel = if (staleBusyLabel) "" else it.liveActivityLabel,
+                    liveStreamingText = if (staleBusyLabel) "" else it.liveStreamingText,
                 )
             }
-            val convId = _uiState.value.activeConversationId
-            if (hadActive && status.activeJobsCount == 0 && !convId.isNullOrBlank()) {
+            if (!convId.isNullOrBlank() && ((hadActive && !hasActiveForConv) || missingAssistantReply || staleBusyLabel)) {
                 loadConversationHistory(convId)
             }
             syncVoiceWorkPhase()
