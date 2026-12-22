@@ -310,10 +310,26 @@ class NexusDesktopApp:
         self.root.geometry("640x740")
         self.root.configure(bg="#0B1020")
         self.root.resizable(False, False)
+        self._apply_window_icon()
 
         self._build_ui()
         self.refresh_status()
         threading.Thread(target=self._check_updates_async, daemon=True).start()
+
+    def _apply_window_icon(self) -> None:
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "nexus_ia.ico")
+        candidates.append(Path(sys.executable).parent / "nexus_ia.ico")
+        candidates.append(Path(__file__).resolve().parents[2] / "installer" / "nexus_ia.ico")
+        for ico in candidates:
+            if ico.exists():
+                try:
+                    self.root.iconbitmap(str(ico))
+                    break
+                except Exception:
+                    pass
 
     def _check_updates_async(self) -> None:
         info = check_github_windows_update(__version__)
