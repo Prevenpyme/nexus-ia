@@ -438,15 +438,64 @@ def create_qr_pairing_payload(
     }
 
 
-def build_qr_photo_image(payload_text: str) -> Any:
-    import qrcode
-    from PIL import ImageTk
+def _find_nexus_icon_path() -> Path | None:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "nexus_ia.ico")
+    candidates.append(Path(sys.executable).parent / "nexus_ia.ico")
+    candidates.append(Path(__file__).resolve().parents[2] / "installer" / "nexus_ia.ico")
+    for ico in candidates:
+        if ico.exists():
+            return ico
+    return None
 
-    qr = qrcode.QRCode(version=None, box_size=5, border=2)
+
+def build_qr_pil_image(payload_text: str, size_px: int = 210, logo_path: Path | None = None) -> Any:
+    """Genera una imagen PIL cuadrada del QR con corrección de error H (30%) y logo Nexus IA centrado."""
+    import qrcode
+    from PIL import Image, ImageDraw
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=8,
+        border=3,
+    )
     qr.add_data(payload_text)
     qr.make(fit=True)
-    img = qr.make_image(fill_color="#0F172A", back_color="#FFFFFF").convert("RGB")
-    return ImageTk.PhotoImage(img)
+    img = qr.make_image(fill_color="#0F172A", back_color="#FFFFFF").convert("RGBA")
+    img = img.resize((size_px, size_px), Image.Resampling.NEAREST)
+
+    ico = logo_path or _find_nexus_icon_path()
+    if ico and ico.exists():
+        try:
+            logo = Image.open(ico).convert("RGBA")
+            logo_side = max(24, int(size_px * 0.20))
+            pad_side = int(logo_side * 1.24)
+            logo = logo.resize((logo_side, logo_side), Image.Resampling.LANCZOS)
+
+            pad_x0 = (size_px - pad_side) // 2
+            pad_y0 = (size_px - pad_side) // 2
+            draw = ImageDraw.Draw(img)
+            draw.rounded_rectangle(
+                [pad_x0, pad_y0, pad_x0 + pad_side, pad_y0 + pad_side],
+                radius=max(6, pad_side // 5),
+                fill=(255, 255, 255, 255),
+            )
+            lx = (size_px - logo_side) // 2
+            ly = (size_px - logo_side) // 2
+            img.alpha_composite(logo, (lx, ly))
+        except Exception:
+            pass
+
+    return img.convert("RGB")
+
+
+def build_qr_photo_image(payload_text: str, size_px: int = 210) -> Any:
+    from PIL import ImageTk
+
+    return ImageTk.PhotoImage(build_qr_pil_image(payload_text, size_px=size_px))
 
 
 def fetch_recent_mobile_activity(cfg_path: Path, limit: int = 8) -> list[dict[str, Any]]:
@@ -554,9 +603,12 @@ class NexusDesktopApp:
 
         self.root = tk.Tk()
         self.root.title(f"Nexus IA para Windows v{__version__}")
-        self.root.geometry("680x760")
+        self.root.geometry("680x840")
+        self.root.minsize(680, 780)
         self.root.configure(bg="#0B1020")
-        self.root.resizable(False, False)
+        self.root.resizable(False, True)
+        self._last_qr_payload_json: str = ""
+        self._qr_popup_photo_ref: Any = None
         self._apply_window_icon()
 
         self._configure_styles()
@@ -582,16 +634,7 @@ class NexusDesktopApp:
         self._schedule_poll()
 
     def _find_icon_path(self) -> Path | None:
-        candidates = []
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            candidates.append(Path(meipass) / "nexus_ia.ico")
-        candidates.append(Path(sys.executable).parent / "nexus_ia.ico")
-        candidates.append(Path(__file__).resolve().parents[2] / "installer" / "nexus_ia.ico")
-        for ico in candidates:
-            if ico.exists():
-                return ico
-        return None
+        return _find_nexus_icon_path()
 
     def _apply_window_icon(self) -> None:
         ico = self._find_icon_path()
@@ -1180,11 +1223,13 @@ class NexusDesktopApp:
         qr_actions = ttk.Frame(card_pair, style="Card.TFrame")
         qr_actions.pack(fill=tk.X, pady=(6, 6))
         tk.Button(qr_actions, text="Generar código QR de emparejamiento", bg="#7C3AED", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6, command=lambda: self.generate_qr(silent=False)).pack(side=tk.LEFT)
+        tk.Button(qr_actions, text="Ampliar QR", bg="#1E293B", fg="#38BDF8", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=6, command=self.open_large_qr_popup).pack(side=tk.LEFT, padx=(8, 0))
         self.lbl_qr_info = ttk.Label(qr_actions, text="", style="Body.TLabel")
         self.lbl_qr_info.pack(side=tk.LEFT, padx=10)
 
-        self.qr_label = tk.Label(card_pair, bg="#131B31", fg="#94A3B8", text="Pulsa «Generar código QR» y escanéalo desde Nexus IA Mobile.")
+        self.qr_label = tk.Label(card_pair, bg="#131B31", fg="#94A3B8", text="Pulsa «Generar código QR» y escanéalo desde Nexus IA Mobile.", cursor="hand2")
         self.qr_label.pack(pady=6)
+        self.qr_label.bind("<Button-1>", lambda _e: self.open_large_qr_popup())
 
         self._update_advanced_labels()
 
@@ -1450,13 +1495,36 @@ class NexusDesktopApp:
         try:
             payload = create_qr_pairing_payload(self.cfg_path, https_url)
             raw_json = json.dumps(payload, separators=(",", ":"))
-            photo = build_qr_photo_image(raw_json)
+            self._last_qr_payload_json = raw_json
+            size_px = 230 if self._current_view == "wizard" else 200
+            photo = build_qr_photo_image(raw_json, size_px=size_px)
             self.qr_photo_ref = photo
             self.qr_label.configure(image=photo, text="")
-            self.lbl_qr_info.configure(text="Válido 5 min · un solo uso")
+            self.lbl_qr_info.configure(text="Válido 5 min · un solo uso (pulsa el QR para ampliar)")
         except Exception as exc:
             if not silent:
                 messagebox.showerror("Error generando QR", str(exc))
+
+    def open_large_qr_popup(self) -> None:
+        if not self._last_qr_payload_json:
+            self.generate_qr(silent=False)
+        if not self._last_qr_payload_json:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Código QR de emparejamiento · Nexus IA")
+        win.configure(bg="#0B1020")
+        win.resizable(False, False)
+        ico = self._find_icon_path()
+        if ico:
+            try:
+                win.iconbitmap(str(ico))
+            except Exception:
+                pass
+        photo = build_qr_photo_image(self._last_qr_payload_json, size_px=340)
+        self._qr_popup_photo_ref = photo
+        tk.Label(win, text="Escanea desde Nexus IA Mobile → Ajustes → Escanear QR", bg="#0B1020", fg="#38BDF8", font=("Segoe UI", 10, "bold"), pady=10, padx=16).pack()
+        tk.Label(win, image=photo, bg="#FFFFFF", padx=10, pady=10).pack(padx=20, pady=6)
+        tk.Button(win, text="Cerrar", bg="#7C3AED", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=16, pady=6, command=win.destroy).pack(pady=(8, 14))
 
     def run(self) -> None:
         self.root.mainloop()

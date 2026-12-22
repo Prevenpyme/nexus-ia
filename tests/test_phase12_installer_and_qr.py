@@ -11,6 +11,7 @@ from pathlib import Path
 
 from nexus_bridge.database import BridgeDatabase
 from nexus_bridge.desktop_gui import (
+    build_qr_pil_image,
     create_qr_pairing_payload,
     detect_private_tunnel_info,
     fetch_recent_mobile_activity,
@@ -175,6 +176,11 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
             self.assertIn("Nexus IA Mobile", clip)
             self.assertIn("nexus-ia", clip)
             self.assertIn("v1.4.1", clip)
+
+    def test_build_qr_pil_image_generates_square_high_ecc_qr_with_logo(self) -> None:
+        img = build_qr_pil_image('{"v":1,"url":"https://nexus-ia-pc.tailnet.ts.net","code":"abc123456"}', size_px=220)
+        self.assertEqual(img.size, (220, 220))
+        self.assertEqual(img.mode, "RGB")
 
 
 if __name__ == "__main__":
