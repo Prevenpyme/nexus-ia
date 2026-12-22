@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -34,6 +35,9 @@ from .database import BridgeDatabase
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Prevenpyme/nexus-ia/releases/latest"
 
 
+_ASSET_SEMVER_RE = re.compile(r"[vV]?(\d+\.\d+\.\d+)")
+
+
 def _parse_semver(raw: str) -> tuple[int, int, int]:
     clean = raw.strip().lstrip("vV").split("-", 1)[0]
     parts = clean.split(".")
@@ -41,6 +45,34 @@ def _parse_semver(raw: str) -> tuple[int, int, int]:
     while len(nums) < 3:
         nums.append(0)
     return (nums[0], nums[1], nums[2])
+
+
+def _extract_asset_semver(asset_name: str) -> str | None:
+    m = _ASSET_SEMVER_RE.search(asset_name)
+    return m.group(1) if m else None
+
+
+def resolve_windows_update_from_release(
+    data: dict[str, Any],
+    current_version: str = __version__,
+) -> tuple[str, str] | None:
+    """Resuelve si una release de GitHub contiene un instalador `.exe` más reciente que `current_version`."""
+    download_url = ""
+    asset_name = ""
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if name.lower().endswith(".exe") and url.startswith("https://"):
+            asset_name = name
+            download_url = url
+            break
+    if not download_url:
+        return None
+    tag_ver = str(data.get("tag_name") or "").strip().lstrip("vV")
+    effective_ver = _extract_asset_semver(asset_name) or tag_ver
+    if not effective_ver or _parse_semver(effective_ver) <= _parse_semver(current_version):
+        return None
+    return (effective_ver, download_url)
 
 
 def check_github_windows_update(current_version: str = __version__) -> tuple[str, str] | None:
@@ -55,21 +87,7 @@ def check_github_windows_update(current_version: str = __version__) -> tuple[str
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        latest = str(data.get("tag_name") or "").strip().lstrip("vV")
-        if not latest or _parse_semver(latest) <= _parse_semver(current_version):
-            return None
-        download_url = ""
-        for asset in data.get("assets") or []:
-            name = str(asset.get("name") or "")
-            url = str(asset.get("browser_download_url") or "")
-            if name.lower().endswith(".exe") and url.startswith("https://"):
-                download_url = url
-                break
-        if not download_url:
-            html_url = str(data.get("html_url") or "")
-            if html_url.startswith("https://"):
-                download_url = html_url
-        return (latest, download_url) if download_url else None
+        return resolve_windows_update_from_release(data, current_version)
     except Exception:
         return None
 

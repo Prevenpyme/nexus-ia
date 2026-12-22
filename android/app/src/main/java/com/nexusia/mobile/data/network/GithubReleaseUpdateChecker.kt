@@ -2,6 +2,10 @@ package com.nexusia.mobile.data.network
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,10 +41,13 @@ private data class GithubLatestReleaseDto(
  * Comprobador ligero y gratuito de actualizaciones mediante la API pública de GitHub Releases.
  * - Solo HTTPS oficial (api.github.com).
  * - Nunca envía tokens, credenciales ni datos del usuario.
+ * - Compara la versión real del asset `.apk` (no solo el tag de la release) para evitar bucles
+ *   cuando una release actualiza únicamente Windows.
  */
 object GithubReleaseUpdateChecker {
     const val REPO_LATEST_API = "https://api.github.com/repos/Prevenpyme/nexus-ia/releases/latest"
 
+    private val assetSemverRegex = Regex("""[vV]?(\d+\.\d+\.\d+)""")
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -58,27 +65,36 @@ object GithubReleaseUpdateChecker {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val body = resp.body?.string().orEmpty()
-                val dto = json.decodeFromString<GithubLatestReleaseDto>(body)
-                val latest = dto.tagName.trim().removePrefix("v").removePrefix("V")
-                if (latest.isBlank() || !isNewerVersion(latest, currentVersion)) {
-                    return@withContext null
-                }
-                val apkUrl = dto.assets
-                    .firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-                    ?.browserDownloadUrl
-                    ?.takeIf { it.startsWith("https://") }
-                    ?: dto.htmlUrl.takeIf { it.startsWith("https://") }
-                    ?: return@withContext null
-                AppUpdateInfo(
-                    latestVersion = latest,
-                    downloadUrl = apkUrl,
-                    releaseNotes = dto.body.take(300),
-                )
+                resolveUpdateFromReleaseJson(body, currentVersion)
             }
         } catch (_: Exception) {
             null
         }
     }
+
+    internal fun resolveUpdateFromReleaseJson(body: String, currentVersion: String): AppUpdateInfo? {
+        if (body.isBlank()) return null
+        val dto = runCatching { json.decodeFromString<GithubLatestReleaseDto>(body) }.getOrNull()
+            ?: return null
+        val apkAsset = dto.assets.firstOrNull { asset ->
+            asset.name.endsWith(".apk", ignoreCase = true) &&
+                asset.browserDownloadUrl.startsWith("https://")
+        } ?: return null
+
+        val tagVersion = dto.tagName.trim().removePrefix("v").removePrefix("V")
+        val effectiveVersion = extractAssetSemver(apkAsset.name) ?: tagVersion
+        if (effectiveVersion.isBlank() || !isNewerVersion(effectiveVersion, currentVersion)) {
+            return null
+        }
+        return AppUpdateInfo(
+            latestVersion = effectiveVersion,
+            downloadUrl = apkAsset.browserDownloadUrl,
+            releaseNotes = dto.body.take(300),
+        )
+    }
+
+    fun extractAssetSemver(assetName: String): String? =
+        assetSemverRegex.find(assetName)?.groupValues?.getOrNull(1)
 
     private val downloadClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -138,6 +154,10 @@ object GithubReleaseUpdateChecker {
                     }
                 }
             }
+            if (!isValidZipArchive(dest)) {
+                runCatching { dest.delete() }
+                return@withContext Result.failure(IllegalStateException("El archivo descargado no es un APK válido."))
+            }
             onProgress(100)
             Result.success(dest)
         } catch (e: Exception) {
@@ -145,9 +165,53 @@ object GithubReleaseUpdateChecker {
         }
     }
 
+    private fun isValidZipArchive(file: File): Boolean {
+        if (!file.exists() || file.length() < 4) return false
+        val header = ByteArray(4)
+        file.inputStream().use { if (it.read(header) < 4) return false }
+        return header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+    }
+
+    fun canInstallPackages(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    fun createUnknownSourcesSettingsIntent(context: Context): Intent {
+        return Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}"),
+        )
+    }
+
+    fun validateDownloadedApk(context: Context, apkFile: File): Result<Unit> {
+        if (!apkFile.exists() || apkFile.length() < 4) {
+            return Result.failure(IllegalStateException("No se encontró el archivo APK descargado."))
+        }
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.PackageInfoFlags.of(0),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        } ?: return Result.failure(IllegalStateException("El archivo APK está dañado o incompleto."))
+
+        if (archiveInfo.packageName != context.packageName) {
+            return Result.failure(
+                IllegalStateException("El APK descargado no corresponde a Nexus IA (${archiveInfo.packageName}).")
+            )
+        }
+        return Result.success(Unit)
+    }
+
     /** Lanza el instalador nativo de Android directamente sobre el APK descargado vía FileProvider. */
     fun launchNativeApkInstaller(context: Context, apkFile: File): Result<Unit> {
-        return runCatching {
+        return validateDownloadedApk(context, apkFile).mapCatching {
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",

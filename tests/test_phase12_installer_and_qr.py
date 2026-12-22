@@ -14,6 +14,7 @@ from nexus_bridge.desktop_gui import (
     create_qr_pairing_payload,
     detect_private_tunnel_info,
     load_json_config,
+    resolve_windows_update_from_release,
     save_json_config,
 )
 
@@ -93,6 +94,38 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
             self.assertTrue(info["connected"])
             self.assertEqual(info["dns_name"], "nexus-ia-pc.tail1234.ts.net")
             self.assertEqual(len(info["peers"]), 1)
+
+    def test_windows_update_uses_exe_asset_version_to_avoid_loops(self) -> None:
+        release_android_only = {
+            "tag_name": "v1.4.1",
+            "html_url": "https://github.com/Prevenpyme/nexus-ia/releases/tag/v1.4.1",
+            "assets": [
+                {
+                    "name": "NexusIA-Setup-v1.4.0-Windows.exe",
+                    "browser_download_url": "https://github.com/Prevenpyme/nexus-ia/releases/download/v1.4.1/NexusIA-Setup-v1.4.0-Windows.exe",
+                },
+                {
+                    "name": "nexus-ia-mobile-v1.4.1-release.apk",
+                    "browser_download_url": "https://github.com/Prevenpyme/nexus-ia/releases/download/v1.4.1/nexus-ia-mobile-v1.4.1-release.apk",
+                },
+            ],
+        }
+        self.assertIsNone(resolve_windows_update_from_release(release_android_only, "1.4.0"))
+
+        release_windows_newer = {
+            "tag_name": "v1.4.1",
+            "assets": [
+                {
+                    "name": "NexusIA-Setup-v1.4.1-Windows.exe",
+                    "browser_download_url": "https://github.com/Prevenpyme/nexus-ia/releases/download/v1.4.1/NexusIA-Setup-v1.4.1-Windows.exe",
+                }
+            ],
+        }
+        res = resolve_windows_update_from_release(release_windows_newer, "1.4.0")
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res[0], "1.4.1")
+        self.assertTrue(res[1].endswith(".exe"))
 
 
 if __name__ == "__main__":

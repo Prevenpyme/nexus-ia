@@ -88,6 +88,7 @@ import com.nexusia.mobile.ui.screens.SettingsScreen
 import com.nexusia.mobile.ui.theme.NexusColors
 import com.nexusia.mobile.ui.theme.NexusIATheme
 import com.nexusia.mobile.ui.viewmodel.NexusViewModel
+import java.io.File
 import com.nexusia.mobile.voice.AndroidSpeechRecognitionManager
 import com.nexusia.mobile.voice.AndroidTextToSpeechManager
 import com.nexusia.mobile.voice.AndroidVoiceFeedbackPerformer
@@ -206,6 +207,70 @@ private fun NexusMobileApp(
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var updateProgressPct by remember { mutableStateOf(0) }
+    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val apk = pendingInstallApk?.takeIf { it.exists() } ?: return@rememberLauncherForActivityResult
+        if (GithubReleaseUpdateChecker.canInstallPackages(context)) {
+            pendingInstallApk = null
+            GithubReleaseUpdateChecker.launchNativeApkInstaller(context, apk)
+                .onFailure { err ->
+                    android.widget.Toast.makeText(
+                        context,
+                        err.message ?: "No se pudo abrir el instalador de Android.",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+        } else {
+            android.widget.Toast.makeText(
+                context,
+                "Activa «Instalar apps desconocidas» para Nexus IA y pulsa Actualizar de nuevo.",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    fun launchOrRequestApkInstall(apkFile: File) {
+        val validation = GithubReleaseUpdateChecker.validateDownloadedApk(context, apkFile)
+        if (validation.isFailure) {
+            android.widget.Toast.makeText(
+                context,
+                validation.exceptionOrNull()?.message ?: "El APK descargado no es válido.",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (!GithubReleaseUpdateChecker.canInstallPackages(context)) {
+            pendingInstallApk = apkFile
+            android.widget.Toast.makeText(
+                context,
+                "Activa «Permitir desde esta fuente» para Nexus IA y vuelve atrás para completar la instalación.",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            runCatching {
+                unknownSourcesLauncher.launch(
+                    GithubReleaseUpdateChecker.createUnknownSourcesSettingsIntent(context)
+                )
+            }.onFailure {
+                android.widget.Toast.makeText(
+                    context,
+                    "Abre Ajustes → Aplicaciones → Nexus IA → Instalar apps desconocidas.",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
+        GithubReleaseUpdateChecker.launchNativeApkInstaller(context, apkFile)
+            .onFailure { err ->
+                android.widget.Toast.makeText(
+                    context,
+                    err.message ?: "No se pudo lanzar el instalador nativo de Android.",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+    }
 
     LaunchedEffect(Unit) {
         availableUpdate = GithubReleaseUpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
@@ -397,18 +462,13 @@ private fun NexusMobileApp(
                                                     context = context,
                                                     downloadUrl = upd.downloadUrl,
                                                     version = upd.latestVersion,
-                                                    onProgress = { pct -> updateProgressPct = pct },
+                                                    onProgress = { pct ->
+                                                        scope.launch { updateProgressPct = pct }
+                                                    },
                                                 )
                                                 isDownloadingUpdate = false
                                                 res.onSuccess { apkFile ->
-                                                    GithubReleaseUpdateChecker.launchNativeApkInstaller(context, apkFile)
-                                                        .onFailure {
-                                                            android.widget.Toast.makeText(
-                                                                context,
-                                                                "Activa «Instalar apps desconocidas» para Nexus IA e inténtalo de nuevo.",
-                                                                android.widget.Toast.LENGTH_LONG,
-                                                            ).show()
-                                                        }
+                                                    launchOrRequestApkInstall(apkFile)
                                                 }.onFailure { err ->
                                                     android.widget.Toast.makeText(
                                                         context,
