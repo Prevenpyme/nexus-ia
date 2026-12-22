@@ -1,0 +1,57 @@
+# ==============================================================================
+# Nexus IA — .gitignore de seguridad (excluye datos privados, secretos y builds)
+# ==============================================================================
+
+# Configuraciones locales con IPs/correos reales y bases de datos SQLite
+server/config.tailscale.json
+server/config.local.json
+server/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Secretos, tokens, claves y certificados
+*.token
+*.keystore
+*.jks
+*.pem
+*.key
+.env
+.env.*
+
+# Entornos virtuales y cachés Python
+server/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Artefactos de compilación Windows y binarios pesados (se publican en GitHub Releases)
+build_win/
+releases/
+*.exe
+*.apk
+*.aab
+*.aar
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+poc_standalone/android_poc/.gradle/
+poc_standalone/android_poc/.kotlin/
+poc_standalone/android_poc/build/
+poc_standalone/android_poc/app/build/
+poc_standalone/android_poc/local.properties
+
+# Sandboxes de pruebas locales
+sandbox_pruebas/
+sandbox_pruebas_2/
+
+# IDE / Sistema
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

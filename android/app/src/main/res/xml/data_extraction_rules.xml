@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <!-- Excluye estrictamente credenciales y claves criptográficas de tsnet de copias en la nube y transferencias entre dispositivos -->
+    <cloud-backup>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="tsnet_state" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="tsnet_state" />
+    </device-transfer>
+</data-extraction-rules>

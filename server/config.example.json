@@ -1,0 +1,23 @@
+{
+  "host": "127.0.0.1",
+  "port": 8765,
+  "backend": "acp",
+  "database_path": "server/data/nexus_bridge_remote.db",
+  "approval_timeout_seconds": 120,
+  "default_agent_mode": "default",
+  "agy_executable": "agy",
+  "enable_web_ui": true,
+  "allowed_client_ips": [
+    "100.x.y.z"
+  ],
+  "trust_local_tailscale_proxy": true,
+  "allowed_tailscale_users": [
+    "tu-correo@ejemplo.com"
+  ],
+  "max_concurrent_jobs": 2,
+  "authorized_roots": [
+    "C:/Users/TU-USUARIO/Desktop/PROYECTOS"
+  ],
+  "excluded_projects": [],
+  "allowed_projects": []
+}

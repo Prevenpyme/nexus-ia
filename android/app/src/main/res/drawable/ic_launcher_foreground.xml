@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Anillo orbital futurista Nexus IA -->
+    <path
+        android:pathData="M54,23 A31,31 0 1,1 53.9,23 Z"
+        android:strokeWidth="2.4"
+        android:strokeColor="#6638BDF8"
+        android:fillColor="#00000000" />
+    <!-- Monograma geométrico 'N' con gradiente violeta -> azul eléctrico -->
+    <path
+        android:pathData="M37,71 L37,37 L44.5,37 L63.5,61 L63.5,37 L71,37 L71,71 L63.5,71 L44.5,47 L44.5,71 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="37"
+                android:startY="37"
+                android:endX="71"
+                android:endY="71"
+                android:type="linear">
+                <item android:offset="0" android:color="#FF38BDF8" />
+                <item android:offset="0.55" android:color="#FF818CF8" />
+                <item android:offset="1" android:color="#FFA855F7" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Nodos neuronales -->
+    <path android:fillColor="#FF38BDF8" android:pathData="M40.75,33 A3.2,3.2 0 1,1 40.7,33 Z" />
+    <path android:fillColor="#FFC084FC" android:pathData="M67.25,75 A3.2,3.2 0 1,1 67.2,75 Z" />
+</vector>

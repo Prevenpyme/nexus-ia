@@ -1,0 +1,22 @@
+{
+  "host": "100.x.y.z",
+  "port": 8765,
+  "backend": "acp",
+  "database_path": "server/data/nexus_bridge_remote.db",
+  "approval_timeout_seconds": 120,
+  "default_agent_mode": "default",
+  "agy_executable": "agy",
+  "enable_web_ui": true,
+  "allowed_client_ips": [
+    "100.y.z.w",
+    "127.0.0.1"
+  ],
+  "allowed_projects": [
+    {
+      "id": "sandbox-pruebas",
+      "name": "Sandbox de Pruebas (Aislado)",
+      "path": "C:/Users/emilio/Desktop/PROYECTOS/NEXUS IA/sandbox_pruebas",
+      "description": "Entorno aislado exclusivo para pruebas remotas de la Fase 3"
+    }
+  ]
+}
