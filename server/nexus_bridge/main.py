@@ -31,6 +31,9 @@ def configure_logging() -> None:
     import os
 
     log_file = os.environ.get("NEXUS_IA_LOG_FILE", "").strip()
+    if not log_file and (sys.stdout is None or sys.stderr is None):
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        log_file = str(Path(local_app) / "NexusIA" / "logs" / "bridge.log")
     handlers: list[logging.Handler] = []
     if log_file:
         log_path = Path(log_file)
@@ -96,9 +99,13 @@ def main() -> int:
         config.backend,
         len(config.allowed_projects),
     )
-    # Bajo pythonw.exe sys.stdout/stderr pueden ser None; evitar log_config por defecto de uvicorn.
+    # Bajo pythonw.exe o PyInstaller --windowed sys.stdout/stderr pueden ser None; evitar log_config por defecto de uvicorn.
     # proxy_headers=False garantiza que Uvicorn nunca reescriba client.host con X-Forwarded-For.
-    log_config = None if os.environ.get("NEXUS_IA_LOG_FILE", "").strip() else uvicorn.config.LOGGING_CONFIG
+    log_config = (
+        None
+        if (sys.stdout is None or sys.stderr is None or os.environ.get("NEXUS_IA_LOG_FILE", "").strip())
+        else uvicorn.config.LOGGING_CONFIG
+    )
     uvicorn.run(
         app,
         host=config.host,
