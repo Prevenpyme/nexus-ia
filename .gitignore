@@ -46,9 +46,10 @@ poc_standalone/android_poc/build/
 poc_standalone/android_poc/app/build/
 poc_standalone/android_poc/local.properties
 
-# Sandboxes de pruebas locales
+# Sandboxes de pruebas locales y contexto local de continuidad
 sandbox_pruebas/
 sandbox_pruebas_2/
+.nexus/
 
 # IDE / Sistema
 .idea/

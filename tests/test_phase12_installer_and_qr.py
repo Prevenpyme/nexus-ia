@@ -13,6 +13,8 @@ from nexus_bridge.database import BridgeDatabase
 from nexus_bridge.desktop_gui import (
     create_qr_pairing_payload,
     detect_private_tunnel_info,
+    fetch_recent_mobile_activity,
+    format_mobile_summary_for_clipboard,
     load_json_config,
     resolve_windows_update_from_release,
     save_json_config,
@@ -126,6 +128,53 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
         assert res is not None
         self.assertEqual(res[0], "1.4.1")
         self.assertTrue(res[1].endswith(".exe"))
+
+    def test_fetch_recent_mobile_activity_and_clipboard_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "test_activity.db"
+            cfg_path = tmp_path / "config.tailscale.json"
+            save_json_config(cfg_path, {"port": 8765, "database_path": str(db_path)})
+
+            import sqlite3
+
+            async def _init_only() -> None:
+                db = BridgeDatabase(db_path)
+                await db.initialize()
+                await db.close()
+
+            asyncio.run(_init_only())
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute(
+                    "INSERT INTO conversations (id, provider, backend_session_id, project_id, project_path, title, model, mode, created_at, updated_at) "
+                    "VALUES ('conv-1', 'acp', 'sess-1', 'nexus-ia', 'C:/test', 'Mejora chat móvil', '', 'default', '2026-12-22T17:00:00Z', '2026-12-22T17:05:00Z')"
+                )
+                con.execute(
+                    "INSERT INTO messages (conversation_id, role, content, input_source, created_at) "
+                    "VALUES ('conv-1', 'user', 'Añade progreso inline al chat', 'voice', '2026-12-22T17:00:01Z')"
+                )
+                con.execute(
+                    "INSERT INTO messages (conversation_id, role, content, input_source, created_at) "
+                    "VALUES ('conv-1', 'assistant', 'He implementado la burbuja inline y publicado v1.4.1.', 'text', '2026-12-22T17:05:00Z')"
+                )
+                con.execute(
+                    "INSERT INTO jobs (id, conversation_id, project_id, status, instruction_text, input_source, created_at, finished_at) "
+                    "VALUES ('job-1', 'conv-1', 'nexus-ia', 'completed', 'Añade progreso inline al chat', 'voice', '2026-12-22T17:00:01Z', '2026-12-22T17:05:00Z')"
+                )
+                con.commit()
+            finally:
+                con.close()
+            items = fetch_recent_mobile_activity(cfg_path, limit=5)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["project_id"], "nexus-ia")
+            self.assertIn("progreso inline", items[0]["prompt"])
+            self.assertIn("v1.4.1", items[0]["summary"])
+
+            clip = format_mobile_summary_for_clipboard(items[0])
+            self.assertIn("Nexus IA Mobile", clip)
+            self.assertIn("nexus-ia", clip)
+            self.assertIn("v1.4.1", clip)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -448,10 +449,92 @@ def build_qr_photo_image(payload_text: str) -> Any:
     return ImageTk.PhotoImage(img)
 
 
+def fetch_recent_mobile_activity(cfg_path: Path, limit: int = 8) -> list[dict[str, Any]]:
+    """Lee en modo seguro los últimos trabajos realizados desde Nexus IA Mobile y su resumen final."""
+    try:
+        cfg = load_json_config(cfg_path)
+        db_path = resolve_db_path(cfg, cfg_path)
+        if not db_path.exists():
+            return []
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "jobs" not in tables:
+                return []
+            rows = con.execute(
+                """
+                SELECT j.id, j.project_id, j.conversation_id, j.status, j.created_at, j.finished_at,
+                       j.error_message, c.title AS conv_title
+                FROM jobs j
+                LEFT JOIN conversations c ON c.id = j.conversation_id
+                ORDER BY j.created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            items: list[dict[str, Any]] = []
+            has_messages = "messages" in tables
+            for r in rows:
+                conv_id = r["conversation_id"]
+                prompt_text = ""
+                summary_text = ""
+                if has_messages and conv_id:
+                    u_row = con.execute(
+                        "SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                        (conv_id,),
+                    ).fetchone()
+                    a_row = con.execute(
+                        "SELECT content FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                        (conv_id,),
+                    ).fetchone()
+                    if u_row and u_row["content"]:
+                        prompt_text = str(u_row["content"]).strip()
+                    if a_row and a_row["content"]:
+                        summary_text = str(a_row["content"]).strip()
+                items.append(
+                    {
+                        "id": str(r["id"]),
+                        "project_id": str(r["project_id"] or "proyecto"),
+                        "conv_title": str(r["conv_title"] or ""),
+                        "status": str(r["status"] or ""),
+                        "created_at": str(r["created_at"] or ""),
+                        "finished_at": str(r["finished_at"] or ""),
+                        "error_message": str(r["error_message"] or ""),
+                        "prompt": prompt_text,
+                        "summary": summary_text,
+                    }
+                )
+            return items
+        finally:
+            con.close()
+    except Exception:
+        return []
+
+
+def format_mobile_summary_for_clipboard(item: dict[str, Any]) -> str:
+    """Genera un resumen limpio listo para pegar en Antigravity Desktop."""
+    proj = item.get("project_id") or "Proyecto"
+    when = item.get("finished_at") or item.get("created_at") or ""
+    status = item.get("status") or ""
+    prompt = (item.get("prompt") or "").strip()
+    summary = (item.get("summary") or item.get("error_message") or "").strip()
+    if len(summary) > 1200:
+        summary = summary[:1197].rstrip() + "…"
+    lines = [
+        f"Resumen del último trabajo realizado desde Nexus IA Mobile ({proj} · {status} · {when}):",
+    ]
+    if prompt:
+        lines.append(f"- Instrucción enviada: {prompt}")
+    if summary:
+        lines.append(f"- Resultado:\n{summary}")
+    return "\n".join(lines)
+
+
 class NexusDesktopApp:
     """Interfaz gráfica principal de Nexus IA para Windows 11 (Asistente 4 pasos + Panel avanzado)."""
 
-    def __init__(self) -> None:
+    def __init__(self, start_minimized: bool = False) -> None:
         self.cfg_path = resolve_config_path()
         self.cfg = load_json_config(self.cfg_path)
         self.bridge_server_thread: threading.Thread | None = None
@@ -465,6 +548,9 @@ class NexusDesktopApp:
         self._current_view: str = "wizard"
         self._wizard_step: int = 1
         self._poll_job: str | None = None
+        self._tray_icon: Any = None
+        self._last_seen_job_id: str = ""
+        self._has_unread_mobile_job: bool = False
 
         self.root = tk.Tk()
         self.root.title(f"Nexus IA para Windows v{__version__}")
@@ -476,6 +562,9 @@ class NexusDesktopApp:
         self._configure_styles()
         self._build_shell()
         self._refresh_data()
+        initial_jobs = fetch_recent_mobile_activity(self.cfg_path, limit=1)
+        if initial_jobs:
+            self._last_seen_job_id = initial_jobs[0]["id"]
 
         # Si aún no hay ningún móvil autorizado, abrir directamente el asistente guiado de 4 pasos
         if not (self.cfg.get("allowed_client_ips") or []):
@@ -483,10 +572,16 @@ class NexusDesktopApp:
         else:
             self.show_advanced_panel()
 
+        self._start_tray_icon()
+        if start_minimized:
+            if not self.bridge_running:
+                self._start_bridge_silent()
+            self.root.withdraw()
+
         threading.Thread(target=self._check_updates_async, daemon=True).start()
         self._schedule_poll()
 
-    def _apply_window_icon(self) -> None:
+    def _find_icon_path(self) -> Path | None:
         candidates = []
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
@@ -495,11 +590,73 @@ class NexusDesktopApp:
         candidates.append(Path(__file__).resolve().parents[2] / "installer" / "nexus_ia.ico")
         for ico in candidates:
             if ico.exists():
-                try:
-                    self.root.iconbitmap(str(ico))
-                    break
-                except Exception:
-                    pass
+                return ico
+        return None
+
+    def _apply_window_icon(self) -> None:
+        ico = self._find_icon_path()
+        if ico:
+            try:
+                self.root.iconbitmap(str(ico))
+            except Exception:
+                pass
+
+    def _start_tray_icon(self) -> None:
+        """Inicia el icono persistente en la bandeja del sistema de Windows (junto al reloj)."""
+        try:
+            import pystray
+            from PIL import Image
+
+            ico_path = self._find_icon_path()
+            if ico_path and ico_path.exists():
+                img = Image.open(ico_path).convert("RGBA")
+            else:
+                img = Image.new("RGBA", (64, 64), (124, 58, 237, 255))
+
+            menu = pystray.Menu(
+                pystray.MenuItem("Abrir Nexus IA", lambda _icon, _item: self.root.after(0, self._restore_from_tray), default=True),
+                pystray.MenuItem("Actividad desde el móvil", lambda _icon, _item: self.root.after(0, self._open_mobile_activity_from_tray)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Salir", lambda _icon, _item: self.root.after(0, self._quit_app)),
+            )
+            self._tray_icon = pystray.Icon("NexusIA", img, f"Nexus IA v{__version__} · Activo", menu)
+            self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
+            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+        except Exception:
+            self._tray_icon = None
+
+    def _minimize_to_tray(self) -> None:
+        if self._tray_icon is not None:
+            self.root.withdraw()
+        else:
+            self._quit_app()
+
+    def _restore_from_tray(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _open_mobile_activity_from_tray(self) -> None:
+        self._has_unread_mobile_job = False
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.title = f"Nexus IA v{__version__} · Activo"
+            except Exception:
+                pass
+        self._restore_from_tray()
+        self.show_mobile_activity_panel()
+
+    def _quit_app(self) -> None:
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _configure_styles(self) -> None:
         style = ttk.Style()
@@ -525,8 +682,24 @@ class NexusDesktopApp:
         ttk.Label(left_h, text=f"Nexus IA · Windows 11 (v{__version__})", style="Title.TLabel").pack(anchor="w")
         ttk.Label(left_h, text="Tu inteligencia artificial, siempre contigo.", style="Sub.TLabel").pack(anchor="w", pady=(0, 8))
 
+        header_btns = ttk.Frame(header, style="Dark.TFrame")
+        header_btns.pack(side=tk.RIGHT, anchor="ne", pady=4)
+
+        self.activity_btn = tk.Button(
+            header_btns,
+            text="Actividad móvil",
+            bg="#1E293B",
+            fg="#38BDF8",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=self.show_mobile_activity_panel,
+        )
+        self.activity_btn.pack(side=tk.LEFT, padx=(0, 6))
+
         self.mode_switch_btn = tk.Button(
-            header,
+            header_btns,
             text="Asistente paso a paso",
             bg="#1E293B",
             fg="#C4B5FD",
@@ -536,7 +709,7 @@ class NexusDesktopApp:
             pady=5,
             command=self._toggle_view_mode,
         )
-        self.mode_switch_btn.pack(side=tk.RIGHT, anchor="ne", pady=4)
+        self.mode_switch_btn.pack(side=tk.LEFT)
 
         self.update_btn = tk.Button(
             self.main,
@@ -555,7 +728,7 @@ class NexusDesktopApp:
         self.status_bar.pack(anchor="w", pady=(6, 0))
 
     def _toggle_view_mode(self) -> None:
-        if self._current_view == "wizard":
+        if self._current_view in ("wizard", "activity"):
             self.show_advanced_panel()
         else:
             self.show_wizard(1)
@@ -595,8 +768,24 @@ class NexusDesktopApp:
                 if changed:
                     if self._current_view == "wizard":
                         self._update_wizard_labels()
-                    else:
+                    elif self._current_view == "advanced":
                         self._update_advanced_labels()
+
+                # Detectar nuevos trabajos finalizados desde Nexus IA Mobile
+                latest = fetch_recent_mobile_activity(self.cfg_path, limit=1)
+                if latest:
+                    top = latest[0]
+                    if top["id"] != self._last_seen_job_id and top["status"] in ("completed", "failed", "cancelled"):
+                        self._last_seen_job_id = top["id"]
+                        self._has_unread_mobile_job = True
+                        if self._tray_icon is not None:
+                            try:
+                                self._tray_icon.title = f"Nexus IA · Nuevo resumen móvil ({top['project_id']})"
+                            except Exception:
+                                pass
+                        self.activity_btn.configure(text="● Actividad móvil", fg="#34D399")
+                        if self._current_view == "activity":
+                            self.show_mobile_activity_panel()
             except Exception:
                 pass
             self._poll_job = self.root.after(2500, _tick)
@@ -999,6 +1188,109 @@ class NexusDesktopApp:
 
         self._update_advanced_labels()
 
+    # ── Panel de actividad reciente desde Nexus IA Mobile ───────────────────
+    def show_mobile_activity_panel(self) -> None:
+        self._current_view = "activity"
+        self._has_unread_mobile_job = False
+        self.activity_btn.configure(text="Actividad móvil", fg="#38BDF8")
+        self.mode_switch_btn.configure(text="Panel principal")
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.title = f"Nexus IA v{__version__} · Activo"
+            except Exception:
+                pass
+        self._clear_content()
+
+        top_bar = ttk.Frame(self.content, style="Dark.TFrame")
+        top_bar.pack(fill=tk.X, pady=(4, 8))
+        ttk.Label(
+            top_bar,
+            text="Últimos trabajos realizados desde Nexus IA Mobile",
+            style="Step.TLabel",
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            top_bar,
+            text="Actualizar lista",
+            bg="#1E293B",
+            fg="#38BDF8",
+            relief="flat",
+            padx=10,
+            pady=4,
+            command=self.show_mobile_activity_panel,
+        ).pack(side=tk.RIGHT)
+
+        items = fetch_recent_mobile_activity(self.cfg_path, limit=8)
+        if not items:
+            empty_card = ttk.Frame(self.content, style="Card.TFrame", padding=18)
+            empty_card.pack(fill=tk.X, pady=8)
+            ttk.Label(
+                empty_card,
+                text="Todavía no hay trabajos registrados desde Nexus IA Mobile.\nCuando envíes una instrucción desde tu teléfono, aquí verás el resumen al volver al PC.",
+                style="Muted.TLabel",
+                wraplength=600,
+            ).pack(anchor="w")
+            return
+
+        canvas = tk.Canvas(self.content, bg="#0B1020", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self.content, orient="vertical", command=canvas.yview)
+        scroll_frame = ttk.Frame(canvas, style="Dark.TFrame")
+        scroll_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scroll_frame, anchor="nw", width=626)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        for item in items:
+            card = ttk.Frame(scroll_frame, style="Card.TFrame", padding=12)
+            card.pack(fill=tk.X, pady=5)
+
+            status_raw = item["status"]
+            status_icon = "✓" if status_raw == "completed" else ("✗" if status_raw == "failed" else "⏳")
+            when = (item["finished_at"] or item["created_at"] or "").replace("T", " ").replace("Z", "")
+            header_row = ttk.Frame(card, style="Card.TFrame")
+            header_row.pack(fill=tk.X)
+            ttk.Label(
+                header_row,
+                text=f"{status_icon} {item['project_id']}  ·  {when}",
+                style="CardTitle.TLabel",
+            ).pack(side=tk.LEFT)
+            tk.Button(
+                header_row,
+                text="Copiar resumen",
+                bg="#334155",
+                fg="white",
+                font=("Segoe UI", 8, "bold"),
+                relief="flat",
+                padx=8,
+                pady=3,
+                command=lambda it=item: self._copy_mobile_summary(it),
+            ).pack(side=tk.RIGHT)
+
+            if item["prompt"]:
+                prompt_preview = item["prompt"] if len(item["prompt"]) <= 180 else item["prompt"][:177] + "…"
+                ttk.Label(
+                    card,
+                    text=f"Pedido desde móvil: {prompt_preview}",
+                    style="Body.TLabel",
+                    wraplength=590,
+                ).pack(anchor="w", pady=(6, 2))
+
+            summary_raw = item["summary"] or item["error_message"] or "(Sin resumen textual)"
+            summary_preview = summary_raw if len(summary_raw) <= 360 else summary_raw[:357] + "…"
+            ttk.Label(
+                card,
+                text=summary_preview,
+                style="Muted.TLabel",
+                wraplength=590,
+                justify=tk.LEFT,
+            ).pack(anchor="w", pady=(2, 0))
+
+    def _copy_mobile_summary(self, item: dict[str, Any]) -> None:
+        text = format_mobile_summary_for_clipboard(item)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_bar.configure(text=f"Resumen de {item['project_id']} copiado al portapapeles (listo para pegar en Antigravity Desktop).")
+
     def _populate_peers_and_ips(self) -> None:
         ips = self.cfg.get("allowed_client_ips") or []
         self.lbl_ips.configure(text="IPs móviles autorizadas: " + (", ".join(ips) if ips else "Ninguna todavía"))
@@ -1029,6 +1321,8 @@ class NexusDesktopApp:
         self._refresh_data()
         if self._current_view == "wizard":
             self._update_wizard_labels()
+        elif self._current_view == "activity":
+            self.show_mobile_activity_panel()
         else:
             self._update_advanced_labels()
         now = datetime.now().strftime("%H:%M:%S")
@@ -1091,7 +1385,7 @@ class NexusDesktopApp:
     def install_autostart(self) -> None:
         try:
             if getattr(sys, "frozen", False):
-                target = f'"{sys.executable}" --bridge-only'
+                target = f'"{sys.executable}" --tray'
             else:
                 target = f'"{sys.executable}" -m nexus_bridge.main --config "{self.cfg_path}"'
             cmd = [
@@ -1186,7 +1480,7 @@ def launch_desktop_or_bridge(argv: list[str] | None = None) -> None:
         sys.argv = [sys.argv[0], "--config", str(cfg_path)]
         bridge_main()
         return
-    NexusDesktopApp().run()
+    NexusDesktopApp(start_minimized=("--tray" in args)).run()
 
 
 if __name__ == "__main__":

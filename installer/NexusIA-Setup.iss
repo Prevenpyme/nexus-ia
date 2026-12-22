@@ -3,7 +3,7 @@
 ; y configura el acceso directo + arranque automático al iniciar sesión.
 
 #define MyAppName "Nexus IA para Windows"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.2"
 #define MyAppPublisher "Nexus IA"
 #define MyAppExeName "NexusIA-Windows.exe"
 
@@ -17,7 +17,7 @@ DefaultGroupName=Nexus IA
 PrivilegesRequired=lowest
 SetupIconFile=nexus_ia.ico
 OutputDir=..\releases
-OutputBaseFilename=NexusIA-Setup-v1.4.0-Windows
+OutputBaseFilename=NexusIA-Setup-v1.4.2-Windows
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -39,5 +39,5 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "schtasks.exe"; Parameters: "/Create /TN ""NexusIABridge"" /TR ""\""{app}\{#MyAppExeName}\"" --bridge-only"" /SC ONLOGON /RL LIMITED /F"; Flags: runhidden; Tasks: autostart
+Filename: "schtasks.exe"; Parameters: "/Create /TN ""NexusIABridge"" /TR ""\""{app}\{#MyAppExeName}\"" --tray"" /SC ONLOGON /RL LIMITED /F"; Flags: runhidden; Tasks: autostart
 Filename: "{app}\{#MyAppExeName}"; Description: "Abrir {#MyAppName} ahora para vincular tu móvil por QR"; Flags: nowait postinstall skipifsilent
