@@ -269,14 +269,16 @@ fun CodeBlockMessageContent(content: String) {
     val clipboard = LocalClipboardManager.current
     val blocks = CodeBlockParser.parse(content)
     if (blocks.isEmpty()) {
-        Text(text = content, style = MaterialTheme.typography.bodyMedium)
+        val formatted = androidx.compose.runtime.remember(content) { MarkdownFormatter.format(content) }
+        Text(text = formatted, style = MaterialTheme.typography.bodyMedium)
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         blocks.forEach { block ->
             when (block) {
                 is MessageBlock.PlainText -> {
-                    Text(text = block.text, style = MaterialTheme.typography.bodyMedium)
+                    val formatted = androidx.compose.runtime.remember(block.text) { MarkdownFormatter.format(block.text) }
+                    Text(text = formatted, style = MaterialTheme.typography.bodyMedium)
                 }
                 is MessageBlock.CodeBlock -> {
                     Surface(
