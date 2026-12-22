@@ -11,7 +11,7 @@ from nexus_bridge.windows_notifier import WindowsToastNotifier, build_safe_toast
 
 class TestPhase10WindowsNotifications(unittest.TestCase):
     def test_01_version_is_0_10_0(self) -> None:
-        self.assertEqual(__version__, "1.0.0")
+        self.assertEqual(__version__, "1.3.0")
 
     def test_02_toast_payload_redacts_secrets_for_lockscreen_safety(self) -> None:
         title, body = build_safe_toast_payload(

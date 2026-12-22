@@ -3,7 +3,7 @@
 ; y configura el acceso directo + arranque automático al iniciar sesión.
 
 #define MyAppName "Nexus IA para Windows"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Nexus IA"
 #define MyAppExeName "NexusIA-Windows.exe"
 
@@ -16,7 +16,7 @@ DefaultDirName={localappdata}\Programs\NexusIA
 DefaultGroupName=Nexus IA
 PrivilegesRequired=lowest
 OutputDir=..\releases
-OutputBaseFilename=NexusIA-Setup-v1.1.0-Windows
+OutputBaseFilename=NexusIA-Setup-v1.3.0-Windows
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

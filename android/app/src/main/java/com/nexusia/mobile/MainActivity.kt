@@ -34,7 +34,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -198,7 +200,10 @@ private fun NexusMobileApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    val scope = rememberCoroutineScope()
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateProgressPct by remember { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         availableUpdate = GithubReleaseUpdateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
@@ -364,29 +369,65 @@ private fun NexusMobileApp(
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                         border = androidx.compose.foundation.BorderStroke(1.dp, NexusColors.ElectricBlue),
                     ) {
-                        androidx.compose.foundation.layout.Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Nueva versión v${upd.latestVersion} disponible",
-                                color = NexusColors.TextPrimary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            androidx.compose.material3.TextButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(upd.downloadUrl))
-                                        )
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            androidx.compose.foundation.layout.Row(
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (isDownloadingUpdate) {
+                                        "Descargando Nexus IA v${upd.latestVersion} ($updateProgressPct%)…"
+                                    } else {
+                                        "Nueva versión v${upd.latestVersion} disponible"
+                                    },
+                                    color = NexusColors.TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (!isDownloadingUpdate) {
+                                    androidx.compose.material3.TextButton(
+                                        onClick = {
+                                            isDownloadingUpdate = true
+                                            updateProgressPct = 0
+                                            scope.launch {
+                                                val res = GithubReleaseUpdateChecker.downloadApkToCache(
+                                                    context = context,
+                                                    downloadUrl = upd.downloadUrl,
+                                                    version = upd.latestVersion,
+                                                    onProgress = { pct -> updateProgressPct = pct },
+                                                )
+                                                isDownloadingUpdate = false
+                                                res.onSuccess { apkFile ->
+                                                    GithubReleaseUpdateChecker.launchNativeApkInstaller(context, apkFile)
+                                                        .onFailure {
+                                                            android.widget.Toast.makeText(
+                                                                context,
+                                                                "Activa «Instalar apps desconocidas» para Nexus IA e inténtalo de nuevo.",
+                                                                android.widget.Toast.LENGTH_LONG,
+                                                            ).show()
+                                                        }
+                                                }.onFailure { err ->
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        err.message ?: "No se pudo descargar la actualización.",
+                                                        android.widget.Toast.LENGTH_LONG,
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Text("Actualizar", color = NexusColors.ElectricBlue)
+                                    }
+                                    androidx.compose.material3.TextButton(onClick = { availableUpdate = null }) {
+                                        Text("✕", color = NexusColors.TextMuted)
                                     }
                                 }
-                            ) {
-                                Text("Descargar", color = NexusColors.ElectricBlue)
                             }
-                            androidx.compose.material3.TextButton(onClick = { availableUpdate = null }) {
-                                Text("✕", color = NexusColors.TextMuted)
+                            if (isDownloadingUpdate) {
+                                androidx.compose.material3.LinearProgressIndicator(
+                                    progress = { (updateProgressPct / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.padding(top = 6.dp),
+                                    color = NexusColors.ElectricBlue,
+                                )
                             }
                         }
                     }

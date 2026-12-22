@@ -323,10 +323,42 @@ class NexusDesktopApp:
 
     def _show_update_banner(self, latest: str, url: str) -> None:
         self.update_btn.configure(
-            text=f"Nueva versión v{latest} disponible · Descargar instalador",
-            command=lambda: webbrowser.open(url),
+            text=f"Nueva versión v{latest} disponible · Actualizar ahora",
+            command=lambda: self._download_and_install_update(latest, url),
         )
         self.update_btn.pack(fill=tk.X, pady=(0, 8))
+
+    def _download_and_install_update(self, latest: str, url: str) -> None:
+        if not url.startswith("https://") or not url.lower().endswith(".exe"):
+            webbrowser.open(url)
+            return
+        self.update_btn.configure(state=tk.DISABLED, text=f"Descargando Nexus IA v{latest}…")
+
+        def _worker() -> None:
+            try:
+                import tempfile
+
+                dest = Path(tempfile.gettempdir()) / f"NexusIA-Setup-v{latest}-Windows.exe"
+                req = urllib.request.Request(url, headers={"User-Agent": f"NexusIA-Windows/{__version__}"})
+                with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    while True:
+                        chunk = resp.read(32768)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        done += len(chunk)
+                        if total > 0:
+                            pct = min(100, int(done * 100 / total))
+                            self.root.after(0, lambda p=pct: self.update_btn.configure(text=f"Descargando v{latest} ({p}%)…"))
+                subprocess.Popen([str(dest)])
+                self.root.after(0, self.root.destroy)
+            except Exception as exc:
+                self.root.after(0, lambda: self.update_btn.configure(state=tk.NORMAL, text=f"Reintentar actualización v{latest}"))
+                self.root.after(0, lambda e=str(exc): messagebox.showerror("Actualización", f"No se pudo descargar: {e}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _build_ui(self) -> None:
         style = ttk.Style()
