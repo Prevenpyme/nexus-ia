@@ -1,11 +1,10 @@
-"""Aplicación de escritorio de Nexus IA para Windows 11 (Fase 12A).
+"""Aplicación de escritorio de Nexus IA para Windows 11 (v1.4.0 — Standalone + Asistente 4 pasos).
 
-Ofrece una interfaz gráfica sencilla en español para que cualquier usuario pueda:
-1. Ver el estado de Google Antigravity, Tailscale Serve y Nexus IA Bridge.
-2. Arrancar o detener Nexus IA Bridge (y activar el arranque automático con Windows).
-3. Elegir la carpeta raíz de proyectos sin editar archivos JSON.
-4. Autorizar con un clic el nodo móvil Android detectado en su red Tailscale.
-5. Generar un código QR de un solo uso (caducidad 5 min) para emparejar Nexus IA Mobile.
+Ofrece una interfaz gráfica guiada en español sin necesidad de instalar Tailscale externo:
+1. Túnel HTTPS/WSS privado embebido (tsnet-windows.exe) o compatibilidad automática con Tailscale existente.
+2. Asistente guiado de 4 pasos para primera configuración (con generación automática de código QR en el Paso 3).
+3. Panel avanzado para gestionar Bridge, carpeta de proyectos, inicio automático y nodos autorizados.
+4. Actualización automática nativa desde GitHub Releases sin abrir el navegador.
 """
 
 from __future__ import annotations
@@ -82,15 +81,78 @@ def default_data_dir() -> Path:
     return d
 
 
+def embedded_tsnet_state_dir() -> Path:
+    d = default_data_dir() / "tsnet_win_state"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def embedded_tsnet_status_path() -> Path:
+    return default_data_dir() / "tsnet_win_status.json"
+
+
+def find_tsnet_windows_exe() -> Path | None:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "tsnet-windows.exe")
+    candidates.append(Path(sys.executable).parent / "tsnet-windows.exe")
+    candidates.append(Path(__file__).resolve().parents[2] / "build_win" / "tsnet-windows.exe")
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def read_embedded_tsnet_status(status_path: Path | None = None) -> dict[str, Any]:
+    path = status_path or embedded_tsnet_status_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def start_embedded_tsnet(
+    port: int = 8765,
+    hostname: str = "nexus-ia-pc",
+    state_dir: Path | None = None,
+    status_path: Path | None = None,
+) -> tuple[bool, str, subprocess.Popen[Any] | None]:
+    exe = find_tsnet_windows_exe()
+    if not exe:
+        return False, "No se encontró el motor embebido tsnet-windows.exe.", None
+    st_dir = state_dir or embedded_tsnet_state_dir()
+    st_file = status_path or embedded_tsnet_status_path()
+    try:
+        proc = subprocess.Popen(
+            [
+                str(exe),
+                "-state-dir",
+                str(st_dir),
+                "-hostname",
+                hostname,
+                "-target",
+                f"http://127.0.0.1:{port}",
+                "-status-file",
+                str(st_file),
+            ],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True, "Motor de túnel privado embebido iniciado.", proc
+    except Exception as exc:
+        return False, str(exc), None
+
+
 def resolve_config_path() -> Path:
     env_cfg = os.environ.get("NEXUS_CONFIG_PATH")
     if env_cfg and Path(env_cfg).exists():
         return Path(env_cfg)
-    # 1. Si estamos en el repositorio de desarrollo, usar server/config.tailscale.json
     repo_cfg = Path(__file__).resolve().parents[1] / "config.tailscale.json"
     if repo_cfg.exists():
         return repo_cfg
-    # 2. En instalación independiente (NexusIA-Setup.exe), usar %LOCALAPPDATA%\NexusIA\config.tailscale.json
     user_cfg = default_data_dir() / "config.tailscale.json"
     if not user_cfg.exists():
         default_projects = Path.home() / "Desktop" / "PROYECTOS"
@@ -124,7 +186,6 @@ def resolve_db_path(cfg: dict[str, Any], cfg_path: Path) -> Path:
     p = Path(raw)
     if p.is_absolute():
         return p
-    # En modo repo, relativo a la raíz del proyecto (padre de server/)
     repo_root = cfg_path.parent.parent
     candidate = repo_root / p
     if candidate.parent.exists():
@@ -133,7 +194,7 @@ def resolve_db_path(cfg: dict[str, Any], cfg_path: Path) -> Path:
 
 
 def load_json_config(cfg_path: Path) -> dict[str, Any]:
-    return json.loads(cfg_path.read_text(encoding="utf-8"))
+    return json.loads(cfg_path.read_text(encoding="utf-8-sig"))
 
 
 def save_json_config(cfg_path: Path, data: dict[str, Any]) -> None:
@@ -169,7 +230,7 @@ def detect_agy_installed() -> tuple[bool, str]:
 
 
 def detect_tailscale_info() -> dict[str, Any]:
-    """Consulta `tailscale status --json` de forma segura (sin ventanas de consola)."""
+    """Consulta `tailscale status --json` externo si está instalado (sin ventanas de consola)."""
     exe = shutil.which("tailscale")
     if not exe:
         return {"installed": False, "dns_name": "", "self_ip": "", "user_login": "", "peers": []}
@@ -220,10 +281,84 @@ def detect_tailscale_info() -> dict[str, Any]:
         return {"installed": True, "dns_name": "", "self_ip": "", "user_login": "", "peers": []}
 
 
+def detect_private_tunnel_info(
+    status_path: Path | None = None,
+    external_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unifica el estado del túnel privado embebido (tsnet-windows.exe) y Tailscale externo si existe."""
+    emb = read_embedded_tsnet_status(status_path)
+    emb_dns = str(emb.get("dns_name") or "").rstrip(".")
+    emb_connected = bool(emb.get("connected", False)) and bool(emb_dns)
+    emb_auth_url = str(emb.get("auth_url") or "").strip()
+    emb_state = str(emb.get("state") or "").strip()
+    emb_err = str(emb.get("last_error") or "").strip()
+
+    if emb_connected:
+        return {
+            "mode": "embedded",
+            "connected": True,
+            "installed": True,
+            "embedded_available": True,
+            "dns_name": emb_dns,
+            "self_ip": str(emb.get("self_ip") or ""),
+            "user_login": str(emb.get("user_login") or ""),
+            "auth_url": "",
+            "state": emb_state or "Running",
+            "last_error": emb_err,
+            "peers": list(emb.get("peers") or []),
+        }
+
+    ext = external_info if external_info is not None else detect_tailscale_info()
+    ext_dns = str(ext.get("dns_name") or "").rstrip(".")
+    if ext.get("installed") and ext_dns:
+        return {
+            "mode": "external",
+            "connected": True,
+            "installed": True,
+            "embedded_available": find_tsnet_windows_exe() is not None,
+            "dns_name": ext_dns,
+            "self_ip": str(ext.get("self_ip") or ""),
+            "user_login": str(ext.get("user_login") or ""),
+            "auth_url": "",
+            "state": "Running",
+            "last_error": "",
+            "peers": list(ext.get("peers") or []),
+        }
+
+    if emb_auth_url or emb_state in ("NeedsLogin", "Starting"):
+        return {
+            "mode": "embedded",
+            "connected": False,
+            "installed": True,
+            "embedded_available": True,
+            "dns_name": emb_dns,
+            "self_ip": str(emb.get("self_ip") or ""),
+            "user_login": str(emb.get("user_login") or ""),
+            "auth_url": emb_auth_url,
+            "state": emb_state or "Starting",
+            "last_error": emb_err,
+            "peers": list(emb.get("peers") or []),
+        }
+
+    return {
+        "mode": "none",
+        "connected": False,
+        "installed": bool(ext.get("installed", False)),
+        "embedded_available": find_tsnet_windows_exe() is not None,
+        "dns_name": "",
+        "self_ip": "",
+        "user_login": "",
+        "auth_url": "",
+        "state": "Stopped",
+        "last_error": emb_err,
+        "peers": [],
+    }
+
+
 def ensure_tailscale_serve_configured(port: int = 8765) -> tuple[bool, str]:
     exe = shutil.which("tailscale")
     if not exe:
-        return False, "Tailscale no está instalado en Windows."
+        return False, "Tailscale externo no está instalado. Usa el túnel privado embebido."
     try:
         proc = subprocess.run(
             [exe, "serve", "--bg", "--https=443", f"http://127.0.0.1:{port}"],
@@ -288,7 +423,7 @@ def build_qr_photo_image(payload_text: str) -> Any:
     import qrcode
     from PIL import ImageTk
 
-    qr = qrcode.QRCode(version=None, box_size=6, border=2)
+    qr = qrcode.QRCode(version=None, box_size=5, border=2)
     qr.add_data(payload_text)
     qr.make(fit=True)
     img = qr.make_image(fill_color="#0F172A", back_color="#FFFFFF").convert("RGB")
@@ -296,25 +431,42 @@ def build_qr_photo_image(payload_text: str) -> Any:
 
 
 class NexusDesktopApp:
-    """Interfaz gráfica principal de Nexus IA para Windows 11."""
+    """Interfaz gráfica principal de Nexus IA para Windows 11 (Asistente 4 pasos + Panel avanzado)."""
 
     def __init__(self) -> None:
         self.cfg_path = resolve_config_path()
         self.cfg = load_json_config(self.cfg_path)
         self.bridge_server_thread: threading.Thread | None = None
+        self.embedded_tsnet_proc: subprocess.Popen[Any] | None = None
         self.qr_photo_ref: Any = None
         self.ts_info: dict[str, Any] = {}
+        self.agy_ok: bool = False
+        self.agy_ver: str = ""
+        self.bridge_running: bool = False
+        self._opened_auth_url: str = ""
+        self._current_view: str = "wizard"
+        self._wizard_step: int = 1
+        self._poll_job: str | None = None
 
         self.root = tk.Tk()
         self.root.title(f"Nexus IA para Windows v{__version__}")
-        self.root.geometry("640x740")
+        self.root.geometry("680x760")
         self.root.configure(bg="#0B1020")
         self.root.resizable(False, False)
         self._apply_window_icon()
 
-        self._build_ui()
-        self.refresh_status()
+        self._configure_styles()
+        self._build_shell()
+        self._refresh_data()
+
+        # Si aún no hay ningún móvil autorizado, abrir directamente el asistente guiado de 4 pasos
+        if not (self.cfg.get("allowed_client_ips") or []):
+            self.show_wizard(1)
+        else:
+            self.show_advanced_panel()
+
         threading.Thread(target=self._check_updates_async, daemon=True).start()
+        self._schedule_poll()
 
     def _apply_window_icon(self) -> None:
         candidates = []
@@ -331,6 +483,109 @@ class NexusDesktopApp:
                 except Exception:
                     pass
 
+    def _configure_styles(self) -> None:
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Dark.TFrame", background="#0B1020")
+        style.configure("Card.TFrame", background="#131B31")
+        style.configure("Title.TLabel", background="#0B1020", foreground="#F8FAFC", font=("Segoe UI", 16, "bold"))
+        style.configure("Sub.TLabel", background="#0B1020", foreground="#38BDF8", font=("Segoe UI", 10))
+        style.configure("Step.TLabel", background="#131B31", foreground="#38BDF8", font=("Segoe UI", 10, "bold"))
+        style.configure("CardTitle.TLabel", background="#131B31", foreground="#C4B5FD", font=("Segoe UI", 11, "bold"))
+        style.configure("Body.TLabel", background="#131B31", foreground="#E2E8F0", font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background="#131B31", foreground="#94A3B8", font=("Segoe UI", 9))
+        style.configure("Ok.TLabel", background="#131B31", foreground="#34D399", font=("Segoe UI", 10, "bold"))
+
+    def _build_shell(self) -> None:
+        self.main = ttk.Frame(self.root, style="Dark.TFrame", padding=16)
+        self.main.pack(fill=tk.BOTH, expand=True)
+
+        header = ttk.Frame(self.main, style="Dark.TFrame")
+        header.pack(fill=tk.X)
+        left_h = ttk.Frame(header, style="Dark.TFrame")
+        left_h.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(left_h, text=f"Nexus IA · Windows 11 (v{__version__})", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(left_h, text="Tu inteligencia artificial, siempre contigo.", style="Sub.TLabel").pack(anchor="w", pady=(0, 8))
+
+        self.mode_switch_btn = tk.Button(
+            header,
+            text="Asistente paso a paso",
+            bg="#1E293B",
+            fg="#C4B5FD",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=self._toggle_view_mode,
+        )
+        self.mode_switch_btn.pack(side=tk.RIGHT, anchor="ne", pady=4)
+
+        self.update_btn = tk.Button(
+            self.main,
+            bg="#F59E0B",
+            fg="#0B1020",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=6,
+        )
+
+        self.content = ttk.Frame(self.main, style="Dark.TFrame")
+        self.content.pack(fill=tk.BOTH, expand=True)
+
+        self.status_bar = ttk.Label(self.main, text="", style="Sub.TLabel")
+        self.status_bar.pack(anchor="w", pady=(6, 0))
+
+    def _toggle_view_mode(self) -> None:
+        if self._current_view == "wizard":
+            self.show_advanced_panel()
+        else:
+            self.show_wizard(1)
+
+    def _clear_content(self) -> None:
+        for w in self.content.winfo_children():
+            w.destroy()
+
+    def _refresh_data(self) -> None:
+        self.cfg = load_json_config(self.cfg_path)
+        self.agy_ok, self.agy_ver = detect_agy_installed()
+        self.ts_info = detect_private_tunnel_info()
+        u = self.ts_info.get("user_login") or ""
+        if u and not self.cfg.get("allowed_tailscale_users"):
+            self.cfg["allowed_tailscale_users"] = [u]
+            save_json_config(self.cfg_path, self.cfg)
+        port = int(self.cfg.get("port") or 8765)
+        self.bridge_running = is_port_open("127.0.0.1", port)
+
+        auth_url = str(self.ts_info.get("auth_url") or "").strip()
+        if auth_url and auth_url != self._opened_auth_url:
+            self._opened_auth_url = auth_url
+            webbrowser.open(auth_url)
+
+    def _schedule_poll(self) -> None:
+        def _tick() -> None:
+            try:
+                prev_conn = bool(self.ts_info.get("connected", False))
+                prev_peers = len(self.ts_info.get("peers") or [])
+                prev_bridge = self.bridge_running
+                self._refresh_data()
+                changed = (
+                    bool(self.ts_info.get("connected", False)) != prev_conn
+                    or len(self.ts_info.get("peers") or []) != prev_peers
+                    or self.bridge_running != prev_bridge
+                )
+                if changed:
+                    if self._current_view == "wizard":
+                        self._update_wizard_labels()
+                    else:
+                        self._update_advanced_labels()
+            except Exception:
+                pass
+            self._poll_job = self.root.after(2500, _tick)
+
+        self._poll_job = self.root.after(2500, _tick)
+
+    # ── Actualizaciones automáticas nativas ─────────────────────────────────
     def _check_updates_async(self) -> None:
         info = check_github_windows_update(__version__)
         if info:
@@ -342,7 +597,7 @@ class NexusDesktopApp:
             text=f"Nueva versión v{latest} disponible · Actualizar ahora",
             command=lambda: self._download_and_install_update(latest, url),
         )
-        self.update_btn.pack(fill=tk.X, pady=(0, 8))
+        self.update_btn.pack(fill=tk.X, pady=(0, 8), before=self.content)
 
     def _download_and_install_update(self, latest: str, url: str) -> None:
         if not url.startswith("https://") or not url.lower().endswith(".exe"):
@@ -376,51 +631,333 @@ class NexusDesktopApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _build_ui(self) -> None:
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Dark.TFrame", background="#0B1020")
-        style.configure("Card.TFrame", background="#131B31")
-        style.configure("Title.TLabel", background="#0B1020", foreground="#F8FAFC", font=("Segoe UI", 16, "bold"))
-        style.configure("Sub.TLabel", background="#0B1020", foreground="#38BDF8", font=("Segoe UI", 10))
-        style.configure("CardTitle.TLabel", background="#131B31", foreground="#C4B5FD", font=("Segoe UI", 11, "bold"))
-        style.configure("Body.TLabel", background="#131B31", foreground="#E2E8F0", font=("Segoe UI", 9))
+    # ── Asistente guiado de 4 pasos ─────────────────────────────────────────
+    def show_wizard(self, step: int) -> None:
+        self._current_view = "wizard"
+        self._wizard_step = max(1, min(4, step))
+        self.mode_switch_btn.configure(text="Abrir panel avanzado")
+        self._clear_content()
+        self._refresh_data()
 
-        main = ttk.Frame(self.root, style="Dark.TFrame", padding=16)
-        main.pack(fill=tk.BOTH, expand=True)
+        card = ttk.Frame(self.content, style="Card.TFrame", padding=18)
+        card.pack(fill=tk.BOTH, expand=True, pady=6)
 
-        ttk.Label(main, text=f"Nexus IA · Windows 11 (v{__version__})", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(main, text="Tu inteligencia artificial, siempre contigo.", style="Sub.TLabel").pack(anchor="w", pady=(0, 12))
-        self.update_btn = tk.Button(main, bg="#F59E0B", fg="#0B1020", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=6)
+        ttk.Label(card, text=f"Asistente de configuración · Paso {self._wizard_step} de 4", style="Step.TLabel").pack(anchor="w")
+
+        if self._wizard_step == 1:
+            self._build_wizard_step_1(card)
+        elif self._wizard_step == 2:
+            self._build_wizard_step_2(card)
+        elif self._wizard_step == 3:
+            self._build_wizard_step_3(card)
+        else:
+            self._build_wizard_step_4(card)
+
+    def _tunnel_status_text(self) -> str:
+        dns = self.ts_info.get("dns_name") or ""
+        mode = self.ts_info.get("mode") or "none"
+        if self.ts_info.get("connected") and dns:
+            label = "túnel privado embebido" if mode == "embedded" else "Tailscale detectado"
+            return f"Túnel HTTPS privado ({label}): ✓ https://{dns}"
+        if self.ts_info.get("auth_url"):
+            return "Túnel privado embebido: Esperando inicio de sesión en el navegador…"
+        if mode == "embedded":
+            return f"Túnel privado embebido: {self.ts_info.get('state') or 'Iniciando…'}"
+        return "Túnel HTTPS privado: Sin conectar (pulsa «Conectar túnel privado»)"
+
+    def _build_wizard_step_1(self, card: ttk.Frame) -> None:
+        ttk.Label(card, text="1. Preparar tu ordenador Windows 11", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 4))
+        ttk.Label(
+            card,
+            text="No necesitas instalar ninguna VPN ni abrir puertos del router. Nexus IA incluye su propio túnel cifrado privado.",
+            style="Muted.TLabel",
+            wraplength=600,
+        ).pack(anchor="w", pady=(0, 12))
+
+        self.w_lbl_agy = ttk.Label(card, text="", style="Body.TLabel")
+        self.w_lbl_agy.pack(anchor="w", pady=4)
+        self.w_lbl_ts = ttk.Label(card, text="", style="Body.TLabel", wraplength=600)
+        self.w_lbl_ts.pack(anchor="w", pady=4)
+        self.w_lbl_bridge = ttk.Label(card, text="", style="Body.TLabel")
+        self.w_lbl_bridge.pack(anchor="w", pady=4)
+
+        actions = ttk.Frame(card, style="Card.TFrame")
+        actions.pack(fill=tk.X, pady=(16, 8))
+        tk.Button(
+            actions,
+            text="Conectar túnel privado embebido",
+            bg="#0284C7",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            pady=7,
+            command=self.start_embedded_tunnel,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            actions,
+            text="Iniciar Bridge",
+            bg="#7C3AED",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            pady=7,
+            command=self.start_bridge,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            actions,
+            text="Comprobar",
+            bg="#1E293B",
+            fg="#38BDF8",
+            relief="flat",
+            padx=10,
+            pady=7,
+            command=self.refresh_status,
+        ).pack(side=tk.RIGHT)
+
+        # Arrancar Bridge automáticamente en el Paso 1 si no está corriendo
+        if not self.bridge_running:
+            self._start_bridge_silent()
+
+        self._update_wizard_labels()
+
+        nav = ttk.Frame(card, style="Card.TFrame")
+        nav.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0))
+        tk.Button(
+            nav,
+            text="Siguiente: carpeta de proyectos →",
+            bg="#7C3AED",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=8,
+            command=lambda: self.show_wizard(2),
+        ).pack(side=tk.RIGHT)
+
+    def _build_wizard_step_2(self, card: ttk.Frame) -> None:
+        ttk.Label(card, text="2. Elegir carpeta de proyectos", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 4))
+        ttk.Label(
+            card,
+            text="Nexus IA detectará automáticamente todos los proyectos dentro de esta carpeta. Ningún archivo sale fuera de tu red privada.",
+            style="Muted.TLabel",
+            wraplength=600,
+        ).pack(anchor="w", pady=(0, 12))
+
+        self.w_lbl_roots = ttk.Label(card, text="", style="Ok.TLabel", wraplength=600)
+        self.w_lbl_roots.pack(anchor="w", pady=8)
+
+        tk.Button(
+            card,
+            text="Elegir o añadir carpeta de proyectos…",
+            bg="#334155",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            pady=7,
+            command=self.choose_project_root,
+        ).pack(anchor="w", pady=8)
+
+        self._update_wizard_labels()
+
+        nav = ttk.Frame(card, style="Card.TFrame")
+        nav.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0))
+        tk.Button(
+            nav,
+            text="← Atrás",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            relief="flat",
+            padx=12,
+            pady=8,
+            command=lambda: self.show_wizard(1),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            nav,
+            text="Siguiente: vincular móvil (QR) →",
+            bg="#7C3AED",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=8,
+            command=lambda: self.show_wizard(3),
+        ).pack(side=tk.RIGHT)
+
+    def _build_wizard_step_3(self, card: ttk.Frame) -> None:
+        ttk.Label(card, text="3. Vincular tu móvil Android (QR automático)", style="CardTitle.TLabel").pack(anchor="w", pady=(6, 4))
+        ttk.Label(
+            card,
+            text="1. Abre Nexus IA en tu móvil → Ajustes → Escanear código QR.\n2. Selecciona tu móvil en la lista de abajo y pulsa «Autorizar móvil».",
+            style="Muted.TLabel",
+            wraplength=600,
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.lbl_qr_info = ttk.Label(card, text="", style="Body.TLabel")
+        self.lbl_qr_info.pack(anchor="w")
+
+        self.qr_label = tk.Label(card, bg="#131B31", fg="#94A3B8", text="Generando código QR…")
+        self.qr_label.pack(pady=8)
+
+        self.lbl_ips = ttk.Label(card, text="", style="Body.TLabel")
+        self.lbl_ips.pack(anchor="w", pady=(4, 4))
+
+        peer_row = ttk.Frame(card, style="Card.TFrame")
+        peer_row.pack(fill=tk.X, pady=4)
+        self.peer_var = tk.StringVar(value="")
+        self.peer_combo = ttk.Combobox(peer_row, textvariable=self.peer_var, state="readonly", width=44)
+        self.peer_combo.pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            peer_row,
+            text="Autorizar móvil",
+            bg="#059669",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=self.authorize_selected_peer,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            peer_row,
+            text="Regenerar QR",
+            bg="#1E293B",
+            fg="#38BDF8",
+            relief="flat",
+            padx=8,
+            pady=5,
+            command=lambda: self.generate_qr(silent=False),
+        ).pack(side=tk.LEFT)
+
+        self._update_wizard_labels()
+        # Generar QR automáticamente al entrar al Paso 3
+        self.generate_qr(silent=True)
+
+        nav = ttk.Frame(card, style="Card.TFrame")
+        nav.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        tk.Button(
+            nav,
+            text="← Atrás",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            relief="flat",
+            padx=12,
+            pady=8,
+            command=lambda: self.show_wizard(2),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            nav,
+            text="Finalizar →",
+            bg="#059669",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=8,
+            command=lambda: self.show_wizard(4),
+        ).pack(side=tk.RIGHT)
+
+    def _build_wizard_step_4(self, card: ttk.Frame) -> None:
+        ttk.Label(card, text="4. ¡Todo listo para usar Nexus IA!", style="Ok.TLabel").pack(anchor="w", pady=(8, 6))
+        dns = self.ts_info.get("dns_name") or "Sin detectar"
+        ips = ", ".join(self.cfg.get("allowed_client_ips") or []) or "Ninguna todavía"
+        roots = ", ".join(self.cfg.get("authorized_roots") or []) or "Ninguna"
+        summary = (
+            f"• Dirección privada HTTPS: https://{dns}\n"
+            f"• Nexus IA Bridge: {'En ejecución' if self.bridge_running else 'Detenido'}\n"
+            f"• Carpeta de proyectos: {roots}\n"
+            f"• Móviles autorizados: {ips}\n\n"
+            "Ya puedes controlar tus proyectos de Google Antigravity desde tu móvil por texto o por voz."
+        )
+        ttk.Label(card, text=summary, style="Body.TLabel", wraplength=600, justify=tk.LEFT).pack(anchor="w", pady=10)
+
+        tk.Button(
+            card,
+            text="Activar inicio automático al encender Windows",
+            bg="#0284C7",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            pady=7,
+            command=self.install_autostart,
+        ).pack(anchor="w", pady=8)
+
+        nav = ttk.Frame(card, style="Card.TFrame")
+        nav.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0))
+        tk.Button(
+            nav,
+            text="Abrir panel avanzado",
+            bg="#1E293B",
+            fg="#C4B5FD",
+            relief="flat",
+            padx=12,
+            pady=8,
+            command=self.show_advanced_panel,
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            nav,
+            text="Cerrar ventana",
+            bg="#7C3AED",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=14,
+            pady=8,
+            command=self.root.destroy,
+        ).pack(side=tk.RIGHT)
+
+    def _update_wizard_labels(self) -> None:
+        if self._wizard_step == 1 and hasattr(self, "w_lbl_agy"):
+            self.w_lbl_agy.configure(text=f"Google Antigravity: {'✓ ' + self.agy_ver if self.agy_ok else '✗ ' + self.agy_ver}")
+            self.w_lbl_ts.configure(text=self._tunnel_status_text())
+            port = int(self.cfg.get("port") or 8765)
+            self.w_lbl_bridge.configure(
+                text=f"Nexus IA Bridge (127.0.0.1:{port}): {'✓ En ejecución' if self.bridge_running else 'Detenido'}"
+            )
+        elif self._wizard_step == 2 and hasattr(self, "w_lbl_roots"):
+            roots = self.cfg.get("authorized_roots") or []
+            self.w_lbl_roots.configure(text="\n".join(roots) if roots else "Ninguna carpeta configurada")
+        elif self._wizard_step == 3 and hasattr(self, "lbl_ips"):
+            self._populate_peers_and_ips()
+
+    # ── Panel avanzado ──────────────────────────────────────────────────────
+    def show_advanced_panel(self) -> None:
+        self._current_view = "advanced"
+        self.mode_switch_btn.configure(text="Asistente paso a paso")
+        self._clear_content()
+        self._refresh_data()
 
         # 1. Tarjeta de estado
-        card_status = ttk.Frame(main, style="Card.TFrame", padding=12)
+        card_status = ttk.Frame(self.content, style="Card.TFrame", padding=12)
         card_status.pack(fill=tk.X, pady=6)
         ttk.Label(card_status, text="1. Estado del sistema", style="CardTitle.TLabel").pack(anchor="w")
-        self.lbl_agy = ttk.Label(card_status, text="Google Antigravity: comprobando…", style="Body.TLabel")
+        self.lbl_agy = ttk.Label(card_status, text="", style="Body.TLabel")
         self.lbl_agy.pack(anchor="w", pady=2)
-        self.lbl_ts = ttk.Label(card_status, text="Tailscale HTTPS privado: comprobando…", style="Body.TLabel")
+        self.lbl_ts = ttk.Label(card_status, text="", style="Body.TLabel", wraplength=600)
         self.lbl_ts.pack(anchor="w", pady=2)
-        self.lbl_bridge = ttk.Label(card_status, text="Nexus IA Bridge: comprobando…", style="Body.TLabel")
+        self.lbl_bridge = ttk.Label(card_status, text="", style="Body.TLabel")
         self.lbl_bridge.pack(anchor="w", pady=2)
 
         btn_row = ttk.Frame(card_status, style="Card.TFrame")
         btn_row.pack(fill=tk.X, pady=(8, 0))
         tk.Button(btn_row, text="Iniciar Bridge", bg="#7C3AED", fg="white", relief="flat", padx=10, pady=5, command=self.start_bridge).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(btn_row, text="Activar Tailscale Serve", bg="#0284C7", fg="white", relief="flat", padx=10, pady=5, command=self.activate_serve).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(btn_row, text="Conectar túnel embebido", bg="#0284C7", fg="white", relief="flat", padx=10, pady=5, command=self.start_embedded_tunnel).pack(side=tk.LEFT, padx=(0, 6))
         tk.Button(btn_row, text="Inicio automático Windows", bg="#1E293B", fg="#E2E8F0", relief="flat", padx=10, pady=5, command=self.install_autostart).pack(side=tk.LEFT, padx=(0, 6))
         tk.Button(btn_row, text="Actualizar", bg="#1E293B", fg="#38BDF8", relief="flat", padx=10, pady=5, command=self.refresh_status).pack(side=tk.RIGHT)
 
         # 2. Carpeta de proyectos
-        card_proj = ttk.Frame(main, style="Card.TFrame", padding=12)
+        card_proj = ttk.Frame(self.content, style="Card.TFrame", padding=12)
         card_proj.pack(fill=tk.X, pady=6)
         ttk.Label(card_proj, text="2. Carpeta de proyectos autorizada", style="CardTitle.TLabel").pack(anchor="w")
-        self.lbl_roots = ttk.Label(card_proj, text="—", style="Body.TLabel", wraplength=580)
+        self.lbl_roots = ttk.Label(card_proj, text="—", style="Body.TLabel", wraplength=600)
         self.lbl_roots.pack(anchor="w", pady=4)
         tk.Button(card_proj, text="Elegir carpeta de proyectos…", bg="#334155", fg="white", relief="flat", padx=10, pady=5, command=self.choose_project_root).pack(anchor="w")
 
         # 3. Vincular móvil por QR y autorizar nodo
-        card_pair = ttk.Frame(main, style="Card.TFrame", padding=12)
+        card_pair = ttk.Frame(self.content, style="Card.TFrame", padding=12)
         card_pair.pack(fill=tk.BOTH, expand=True, pady=6)
         ttk.Label(card_pair, text="3. Vincular Nexus IA Mobile (Código QR · 5 min)", style="CardTitle.TLabel").pack(anchor="w")
         self.lbl_ips = ttk.Label(card_pair, text="IPs móviles autorizadas: —", style="Body.TLabel")
@@ -429,48 +966,24 @@ class NexusDesktopApp:
         peer_row = ttk.Frame(card_pair, style="Card.TFrame")
         peer_row.pack(fill=tk.X, pady=4)
         self.peer_var = tk.StringVar(value="")
-        self.peer_combo = ttk.Combobox(peer_row, textvariable=self.peer_var, state="readonly", width=44)
+        self.peer_combo = ttk.Combobox(peer_row, textvariable=self.peer_var, state="readonly", width=46)
         self.peer_combo.pack(side=tk.LEFT, padx=(0, 8))
         tk.Button(peer_row, text="Autorizar móvil", bg="#059669", fg="white", relief="flat", padx=10, pady=4, command=self.authorize_selected_peer).pack(side=tk.LEFT)
 
         qr_actions = ttk.Frame(card_pair, style="Card.TFrame")
         qr_actions.pack(fill=tk.X, pady=(6, 6))
-        tk.Button(qr_actions, text="Generar código QR de emparejamiento", bg="#7C3AED", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6, command=self.generate_qr).pack(side=tk.LEFT)
+        tk.Button(qr_actions, text="Generar código QR de emparejamiento", bg="#7C3AED", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6, command=lambda: self.generate_qr(silent=False)).pack(side=tk.LEFT)
         self.lbl_qr_info = ttk.Label(qr_actions, text="", style="Body.TLabel")
         self.lbl_qr_info.pack(side=tk.LEFT, padx=10)
 
         self.qr_label = tk.Label(card_pair, bg="#131B31", fg="#94A3B8", text="Pulsa «Generar código QR» y escanéalo desde Nexus IA Mobile.")
-        self.qr_label.pack(pady=8)
+        self.qr_label.pack(pady=6)
 
-    def refresh_status(self) -> None:
-        self.cfg = load_json_config(self.cfg_path)
-        agy_ok, agy_ver = detect_agy_installed()
-        self.lbl_agy.configure(text=f"Google Antigravity: {'✓ ' + agy_ver if agy_ok else '✗ ' + agy_ver}")
+        self._update_advanced_labels()
 
-        self.ts_info = detect_tailscale_info()
-        dns = self.ts_info.get("dns_name") or ""
-        if self.ts_info.get("installed") and dns:
-            self.lbl_ts.configure(text=f"Tailscale HTTPS privado: ✓ https://{dns}")
-            # Garantizar usuario Tailscale en config si está vacío
-            u = self.ts_info.get("user_login") or ""
-            if u and not self.cfg.get("allowed_tailscale_users"):
-                self.cfg["allowed_tailscale_users"] = [u]
-                save_json_config(self.cfg_path, self.cfg)
-        elif self.ts_info.get("installed"):
-            self.lbl_ts.configure(text="Tailscale instalado, inicia sesión en Tailscale para obtener tu URL *.ts.net.")
-        else:
-            self.lbl_ts.configure(text="✗ Tailscale no detectado. Instálalo gratis desde tailscale.com/download.")
-
-        port = int(self.cfg.get("port") or 8765)
-        running = is_port_open("127.0.0.1", port)
-        self.lbl_bridge.configure(text=f"Nexus IA Bridge (127.0.0.1:{port}): {'✓ En ejecución' if running else 'Detenido'}")
-
-        roots = self.cfg.get("authorized_roots") or []
-        self.lbl_roots.configure(text=", ".join(roots) if roots else "Ninguna carpeta configurada")
-
+    def _populate_peers_and_ips(self) -> None:
         ips = self.cfg.get("allowed_client_ips") or []
         self.lbl_ips.configure(text="IPs móviles autorizadas: " + (", ".join(ips) if ips else "Ninguna todavía"))
-
         peers = self.ts_info.get("peers") or []
         peer_labels = [
             f"{p['ip']}  ({p['hostname']} · {p['os']}{' · online' if p['online'] else ''})"
@@ -480,26 +993,73 @@ class NexusDesktopApp:
         if peer_labels and not self.peer_var.get():
             self.peer_var.set(peer_labels[0])
 
+    def _update_advanced_labels(self) -> None:
+        if not hasattr(self, "lbl_agy"):
+            return
+        self.lbl_agy.configure(text=f"Google Antigravity: {'✓ ' + self.agy_ver if self.agy_ok else '✗ ' + self.agy_ver}")
+        self.lbl_ts.configure(text=self._tunnel_status_text())
+        port = int(self.cfg.get("port") or 8765)
+        self.lbl_bridge.configure(
+            text=f"Nexus IA Bridge (127.0.0.1:{port}): {'✓ En ejecución' if self.bridge_running else 'Detenido'}"
+        )
+        roots = self.cfg.get("authorized_roots") or []
+        self.lbl_roots.configure(text=", ".join(roots) if roots else "Ninguna carpeta configurada")
+        self._populate_peers_and_ips()
+
+    # ── Acciones comunes ────────────────────────────────────────────────────
+    def refresh_status(self) -> None:
+        self._refresh_data()
+        if self._current_view == "wizard":
+            self._update_wizard_labels()
+        else:
+            self._update_advanced_labels()
+        now = datetime.now().strftime("%H:%M:%S")
+        self.status_bar.configure(text=f"Estado actualizado a las {now}")
+
+    def start_embedded_tunnel(self) -> None:
+        if self.ts_info.get("connected"):
+            messagebox.showinfo("Túnel privado", f"El túnel HTTPS ya está activo:\nhttps://{self.ts_info.get('dns_name')}")
+            return
+        port = int(self.cfg.get("port") or 8765)
+        ok, msg, proc = start_embedded_tsnet(port=port)
+        if not ok:
+            messagebox.showwarning("Túnel privado embebido", msg)
+            return
+        self.embedded_tsnet_proc = proc
+        self.status_bar.configure(text="Iniciando túnel privado embebido… Se abrirá el navegador si necesitas iniciar sesión.")
+        self.root.after(1500, self.refresh_status)
+
+    def _start_bridge_silent(self) -> None:
+        port = int(self.cfg.get("port") or 8765)
+        if is_port_open("127.0.0.1", port):
+            return
+        if getattr(sys, "frozen", False):
+            subprocess.Popen(
+                [sys.executable, "--bridge-only"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            def _run() -> None:
+                import uvicorn
+                from .app import create_app
+                from .config import load_config
+
+                os.environ["NEXUS_CONFIG_PATH"] = str(self.cfg_path)
+                bridge_cfg = load_config(self.cfg_path)
+                app = create_app(bridge_cfg)
+                uvicorn.run(app, host=bridge_cfg.host, port=bridge_cfg.port, log_level="warning")
+
+            self.bridge_server_thread = threading.Thread(target=_run, daemon=True)
+            self.bridge_server_thread.start()
+        self.root.after(1500, self.refresh_status)
+
     def start_bridge(self) -> None:
         port = int(self.cfg.get("port") or 8765)
         if is_port_open("127.0.0.1", port):
             messagebox.showinfo("Nexus IA", "Nexus IA Bridge ya está en ejecución.")
             self.refresh_status()
             return
-
-        def _run() -> None:
-            import uvicorn
-            from .app import create_app
-            from .config import load_config
-
-            os.environ["NEXUS_CONFIG_PATH"] = str(self.cfg_path)
-            bridge_cfg = load_config(self.cfg_path)
-            app = create_app(bridge_cfg)
-            uvicorn.run(app, host=bridge_cfg.host, port=bridge_cfg.port, log_level="warning")
-
-        self.bridge_server_thread = threading.Thread(target=_run, daemon=True)
-        self.bridge_server_thread.start()
-        self.root.after(1500, self.refresh_status)
+        self._start_bridge_silent()
 
     def activate_serve(self) -> None:
         port = int(self.cfg.get("port") or 8765)
@@ -548,12 +1108,12 @@ class NexusDesktopApp:
         self.cfg["authorized_roots"] = roots
         save_json_config(self.cfg_path, self.cfg)
         self.refresh_status()
-        messagebox.showinfo("Carpeta autorizada", f"Carpeta añadida:\n{norm}\nReinicia el Bridge si estaba activo.")
+        messagebox.showinfo("Carpeta autorizada", f"Carpeta añadida:\n{norm}")
 
     def authorize_selected_peer(self) -> None:
         sel = self.peer_var.get().strip()
         if not sel:
-            messagebox.showwarning("Autorizar móvil", "No hay ningún nodo móvil seleccionado. Autentica primero el móvil en Standalone y pulsa Actualizar.")
+            messagebox.showwarning("Autorizar móvil", "No hay ningún nodo móvil seleccionado. Escanea primero el QR desde Nexus IA Mobile y espera unos segundos.")
             return
         ip = sel.split()[0].strip()
         ips = list(self.cfg.get("allowed_client_ips") or [])
@@ -562,14 +1122,17 @@ class NexusDesktopApp:
             self.cfg["allowed_client_ips"] = ips
             save_json_config(self.cfg_path, self.cfg)
             self.refresh_status()
-            messagebox.showinfo("Móvil autorizado", f"IP {ip} autorizada en Nexus IA Bridge.\nReinicia el Bridge para aplicar el cambio.")
+            messagebox.showinfo("Móvil autorizado", f"IP {ip} autorizada en Nexus IA Bridge.")
         else:
             messagebox.showinfo("Móvil autorizado", f"La IP {ip} ya estaba autorizada.")
 
-    def generate_qr(self) -> None:
+    def generate_qr(self, silent: bool = False) -> None:
         dns = self.ts_info.get("dns_name") or ""
         if not dns:
-            messagebox.showwarning("Código QR", "No se detectó tu dirección Tailscale (*.ts.net). Comprueba que Tailscale esté conectado.")
+            if not silent:
+                messagebox.showwarning("Código QR", "Conecta primero el túnel privado embebido en el Paso 1 para obtener tu URL HTTPS privada.")
+            elif hasattr(self, "qr_label"):
+                self.qr_label.configure(text="Conecta primero el túnel privado en el Paso 1 para generar el QR automáticamente.")
             return
         https_url = f"https://{dns}"
         try:
@@ -580,7 +1143,8 @@ class NexusDesktopApp:
             self.qr_label.configure(image=photo, text="")
             self.lbl_qr_info.configure(text="Válido 5 min · un solo uso")
         except Exception as exc:
-            messagebox.showerror("Error generando QR", str(exc))
+            if not silent:
+                messagebox.showerror("Error generando QR", str(exc))
 
     def run(self) -> None:
         self.root.mainloop()
@@ -592,6 +1156,14 @@ def launch_desktop_or_bridge(argv: list[str] | None = None) -> None:
         from .main import main as bridge_main
 
         cfg_path = resolve_config_path()
+        cfg = load_json_config(cfg_path)
+        port = int(cfg.get("port") or 8765)
+        # Si el usuario utiliza el túnel embebido en Windows (sin Tailscale externo activo), arrancarlo también al iniciar sesión
+        state_file = embedded_tsnet_state_dir() / "tailscaled.state"
+        ext = detect_tailscale_info()
+        if state_file.exists() and not (ext.get("installed") and ext.get("dns_name")):
+            start_embedded_tsnet(port=port)
+
         os.environ.setdefault("NEXUS_CONFIG_PATH", str(cfg_path))
         sys.argv = [sys.argv[0], "--config", str(cfg_path)]
         bridge_main()

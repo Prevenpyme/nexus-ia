@@ -1,4 +1,4 @@
-"""Pruebas automáticas de la Fase 12A: generador QR de un solo uso y configuración GUI Windows."""
+"""Pruebas automáticas de la Fase 12: QR de un solo uso, BOM UTF-8 y túnel privado embebido Windows."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ import unittest
 from pathlib import Path
 
 from nexus_bridge.database import BridgeDatabase
-from nexus_bridge.desktop_gui import create_qr_pairing_payload, load_json_config, save_json_config
+from nexus_bridge.desktop_gui import (
+    create_qr_pairing_payload,
+    detect_private_tunnel_info,
+    load_json_config,
+    save_json_config,
+)
 
 
 class TestPhase12DesktopAndQrPairing(unittest.TestCase):
@@ -44,7 +49,6 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
             self.assertTrue(len(payload["code"]) >= 32)
             self.assertNotIn("nxdev_", json.dumps(payload))
 
-            # Verificar que el código existe en SQLite solo como hash SHA-256 y se consume una única vez
             async def _verify_redeem() -> None:
                 db = BridgeDatabase(db_path)
                 await db.initialize()
@@ -57,6 +61,38 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
                 await db.close()
 
             asyncio.run(_verify_redeem())
+
+    def test_load_json_config_handles_utf8_bom_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.tailscale.json"
+            cfg_path.write_text(json.dumps({"port": 8765, "allowed_client_ips": ["100.84.16.82"]}), encoding="utf-8-sig")
+            loaded = load_json_config(cfg_path)
+            self.assertEqual(loaded["allowed_client_ips"], ["100.84.16.82"])
+
+    def test_detect_private_tunnel_prefers_connected_embedded_tsnet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "tsnet_win_status.json"
+            st_path.write_text(
+                json.dumps(
+                    {
+                        "state": "Running",
+                        "connected": True,
+                        "dns_name": "nexus-ia-pc.tail1234.ts.net",
+                        "self_ip": "100.64.0.10",
+                        "user_login": "usuario@example.com",
+                        "peers": [{"hostname": "nexus-ia-mobile", "os": "android", "ip": "100.64.0.20", "online": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            info = detect_private_tunnel_info(
+                status_path=st_path,
+                external_info={"installed": False, "dns_name": "", "peers": []},
+            )
+            self.assertEqual(info["mode"], "embedded")
+            self.assertTrue(info["connected"])
+            self.assertEqual(info["dns_name"], "nexus-ia-pc.tail1234.ts.net")
+            self.assertEqual(len(info["peers"]), 1)
 
 
 if __name__ == "__main__":

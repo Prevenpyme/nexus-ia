@@ -1,3 +1,3 @@
 """Nexus IA Bridge — Servidor intermediario seguro para Windows 11."""
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
