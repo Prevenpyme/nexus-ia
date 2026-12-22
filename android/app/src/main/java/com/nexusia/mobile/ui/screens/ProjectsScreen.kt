@@ -523,51 +523,51 @@ fun ProjectsScreen(
                             }
                         }
 
+                        Text(
+                            text = "Actividad: ${project.lastActivityAt ?: project.lastModifiedAt ?: "—"}",
+                            fontSize = 11.sp,
+                            color = NexusColors.TextMuted,
+                            maxLines = 1,
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "Actividad: ${project.lastActivityAt ?: project.lastModifiedAt ?: "—"}",
-                                fontSize = 11.sp,
-                                color = NexusColors.TextMuted,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Button(
+                                onClick = { onOpenProjectChat(project.id) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = NexusColors.VioletPrimary),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) {
-                                Button(
-                                    onClick = { onOpenProjectChat(project.id) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = NexusColors.VioletPrimary),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                ) {
-                                    Icon(Icons.Outlined.ChatBubbleOutline, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.size(4.dp))
-                                    Text("Chat", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                                OutlinedButton(
-                                    onClick = { onExploreProject(project.id) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, NexusColors.ElectricBlue),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                ) {
-                                    Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = NexusColors.ElectricBlue, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.size(4.dp))
-                                    Text("Explorar", color = NexusColors.ElectricBlue, fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { onOpenProjectSummary(project.id) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, NexusColors.VioletBright),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                ) {
-                                    Text("Resumen", color = NexusColors.VioletBright, fontSize = 12.sp)
-                                }
+                                Icon(Icons.Outlined.ChatBubbleOutline, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text("Chat", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = { onExploreProject(project.id) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, NexusColors.ElectricBlue),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = NexusColors.ElectricBlue, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text("Explorar", color = NexusColors.ElectricBlue, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenProjectSummary(project.id) },
+                                modifier = Modifier.height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, NexusColors.VioletBright),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            ) {
+                                Text("Resumen", color = NexusColors.VioletBright, fontSize = 12.sp)
                             }
                         }
                     }
