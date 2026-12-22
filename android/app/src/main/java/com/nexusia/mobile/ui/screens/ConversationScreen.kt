@@ -1,6 +1,7 @@
 package com.nexusia.mobile.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,17 +10,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.VolumeOff
@@ -28,6 +35,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,17 +47,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexusia.mobile.ui.components.ActivityProgressFormatter
 import com.nexusia.mobile.ui.components.ApprovalCard
 import com.nexusia.mobile.ui.components.CodeBlockMessageContent
 import com.nexusia.mobile.ui.components.jobStatusLabelEs
 import com.nexusia.mobile.ui.theme.NexusColors
 import com.nexusia.mobile.ui.viewmodel.NexusUiState
+import kotlinx.coroutines.delay
 
 @Composable
 fun ConversationScreen(
@@ -64,10 +80,14 @@ fun ConversationScreen(
     onStopSpeaking: () -> Unit,
 ) {
     val listState = rememberLazyListState()
-    val totalItems = state.messages.size + if (state.liveStreamingText.isNotEmpty()) 1 else 0
+    val isWorking = state.isSendingInstruction || state.activeConversationJob != null
+    val showProgressBubble = isWorking || state.liveToolUpdates.isNotEmpty()
+    val totalItems = state.messages.size +
+        (if (showProgressBubble) 1 else 0) +
+        (if (state.liveStreamingText.isNotEmpty()) 1 else 0)
     val vState = state.voiceState
 
-    LaunchedEffect(totalItems, state.liveStreamingText.length) {
+    LaunchedEffect(totalItems, state.liveStreamingText.length, state.liveToolUpdates.size) {
         if (totalItems > 0) {
             listState.animateScrollToItem(totalItems - 1)
         }
@@ -115,11 +135,20 @@ fun ConversationScreen(
                     val subtitle = when {
                         vState.isListening -> "Escuchando voz…"
                         vState.isSpeaking -> "Reproduciendo respuesta…"
-                        state.liveActivityLabel.isNotBlank() -> state.liveActivityLabel
+                        isWorking -> ActivityProgressFormatter.formatLatestHumanStatus(
+                            state.liveToolUpdates,
+                            state.liveActivityLabel,
+                        )
                         activeJob != null -> "Estado: ${jobStatusLabelEs(activeJob.status)}"
                         else -> state.selectedProject?.name ?: "Selecciona un proyecto"
                     }
-                    Text(text = subtitle, style = MaterialTheme.typography.labelMedium, color = NexusColors.ElectricBlue)
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NexusColors.ElectricBlue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
                 val activeJob = state.activeConversationJob
@@ -162,25 +191,9 @@ fun ConversationScreen(
             )
         }
 
-        // Actividad reciente de herramientas
-        if (state.liveToolUpdates.isNotEmpty()) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = NexusColors.CodeBg,
-                border = BorderStroke(1.dp, NexusColors.BorderSubtle),
-            ) {
-                Column(modifier = Modifier.padding(8.dp)) {
-                    state.liveToolUpdates.takeLast(3).forEach { line ->
-                        Text("• $line", style = MaterialTheme.typography.labelMedium, color = NexusColors.TextMuted)
-                    }
-                }
-            }
-        }
-
-        // Lista de mensajes y respuesta en tiempo real
+        // Lista de mensajes, progreso inline del agente y respuesta en tiempo real
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (state.messages.isEmpty() && state.liveStreamingText.isEmpty()) {
+            if (state.messages.isEmpty() && state.liveStreamingText.isEmpty() && !showProgressBubble) {
                 Text(
                     text = "Aún no hay mensajes en esta conversación.\nDicta por voz o escribe una instrucción abajo para continuar la sesión ACP.",
                     style = MaterialTheme.typography.labelMedium,
@@ -247,6 +260,17 @@ fun ConversationScreen(
                                     CodeBlockMessageContent(msg.content)
                                 }
                             }
+                        }
+                    }
+
+                    if (showProgressBubble) {
+                        item(key = "inline-job-progress") {
+                            InlineJobProgressBubble(
+                                jobKey = state.activeConversationJob?.id ?: "pending",
+                                isWorking = isWorking,
+                                liveActivityLabel = state.liveActivityLabel,
+                                liveToolUpdates = state.liveToolUpdates,
+                            )
                         }
                     }
 
@@ -327,6 +351,131 @@ fun ConversationScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = NexusColors.VioletPrimary),
             ) {
                 Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Enviar")
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineJobProgressBubble(
+    jobKey: String,
+    isWorking: Boolean,
+    liveActivityLabel: String,
+    liveToolUpdates: List<String>,
+) {
+    var expanded by remember(jobKey) { mutableStateOf(false) }
+    var elapsedSeconds by remember(jobKey) { mutableLongStateOf(0L) }
+
+    LaunchedEffect(jobKey, isWorking) {
+        if (isWorking) {
+            while (true) {
+                delay(1_000L)
+                elapsedSeconds += 1L
+            }
+        } else {
+            expanded = false
+        }
+    }
+
+    val humanAction = ActivityProgressFormatter.formatLatestHumanStatus(liveToolUpdates, liveActivityLabel)
+    val meaningfulSteps = liveToolUpdates.mapNotNull { ActivityProgressFormatter.summarizeHumanAction(it) }
+    val stepCount = meaningfulSteps.size.coerceAtLeast(if (liveToolUpdates.isNotEmpty()) 1 else 0)
+    val hasDetails = liveToolUpdates.isNotEmpty()
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(0.96f),
+        shape = RoundedCornerShape(14.dp),
+        color = if (isWorking) NexusColors.SurfaceElevated else NexusColors.SurfaceDark,
+        border = BorderStroke(
+            1.dp,
+            if (isWorking) NexusColors.ElectricBlue.copy(alpha = 0.65f) else NexusColors.BorderSubtle,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (hasDetails) Modifier.clickable { expanded = !expanded } else Modifier),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (isWorking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = NexusColors.ElectricBlue,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = NexusColors.SuccessGreen,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isWorking) humanAction else "Proceso finalizado",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isWorking) Color(0xFFF8FAFC) else NexusColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val metaParts = buildList {
+                        if (elapsedSeconds > 0L) add(ActivityProgressFormatter.formatElapsed(elapsedSeconds))
+                        if (stepCount > 0) add(if (stepCount == 1) "1 paso" else "$stepCount pasos")
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            fontSize = 11.sp,
+                            color = if (isWorking) NexusColors.ElectricBlue else NexusColors.TextMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                if (hasDetails) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (expanded) "Ocultar" else "Ver detalle",
+                            fontSize = 11.sp,
+                            color = NexusColors.TextMuted,
+                        )
+                        Icon(
+                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (expanded) "Ocultar detalle" else "Ver detalle",
+                            tint = NexusColors.TextMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            if (expanded && hasDetails) {
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = NexusColors.BorderSubtle)
+                Spacer(modifier = Modifier.height(6.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 160.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    liveToolUpdates.takeLast(12).forEach { raw ->
+                        Text(
+                            text = "• ${ActivityProgressFormatter.formatCompactDetailLine(raw)}",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = NexusColors.TextMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
