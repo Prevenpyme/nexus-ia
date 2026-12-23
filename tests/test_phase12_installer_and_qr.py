@@ -14,11 +14,17 @@ from nexus_bridge.desktop_gui import (
     build_qr_pil_image,
     create_qr_pairing_payload,
     detect_private_tunnel_info,
+    discover_projects_for_gui,
+    fetch_active_mobile_job,
     fetch_recent_mobile_activity,
+    fetch_registered_devices,
     format_mobile_summary_for_clipboard,
     load_json_config,
+    resolve_project_path_for_activity,
     resolve_windows_update_from_release,
+    revoke_registered_device,
     save_json_config,
+    toggle_project_excluded,
 )
 
 
@@ -181,6 +187,70 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
         img = build_qr_pil_image('{"v":1,"url":"https://nexus-ia-pc.tailnet.ts.net","code":"abc123456"}', size_px=220)
         self.assertEqual(img.size, (220, 220))
         self.assertEqual(img.mode, "RGB")
+
+    def test_v160_devices_active_job_and_project_visibility_helpers(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            proj_root = tmp_path / "PROYECTOS"
+            proj_a = proj_root / "MiApp"
+            proj_a.mkdir(parents=True)
+            db_path = tmp_path / "test_v160.db"
+            cfg_path = tmp_path / "config.tailscale.json"
+            save_json_config(
+                cfg_path,
+                {
+                    "port": 8765,
+                    "database_path": str(db_path),
+                    "authorized_roots": [str(proj_root)],
+                    "excluded_projects": [],
+                },
+            )
+
+            async def _init_db() -> None:
+                db = BridgeDatabase(db_path)
+                await db.initialize()
+                await db.close()
+
+            asyncio.run(_init_db())
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute(
+                    "INSERT INTO authorized_devices (id, name, token_hash, transport, created_at) "
+                    "VALUES ('dev-1', 'Poco F6', 'hash123', 'tailscale', '2026-12-23T07:00:00Z')"
+                )
+                con.execute(
+                    "INSERT INTO conversations (id, provider, backend_session_id, project_id, project_path, title, model, mode, created_at, updated_at) "
+                    "VALUES ('c-run', 'acp', 's-1', 'miapp', ?, 'Test', '', 'default', '2026-12-23T07:00:00Z', '2026-12-23T07:00:00Z')",
+                    (str(proj_a),),
+                )
+                con.execute(
+                    "INSERT INTO jobs (id, conversation_id, project_id, status, instruction_text, input_source, created_at) "
+                    "VALUES ('j-run', 'c-run', 'miapp', 'running', 'Revisar pruebas', 'voice', '2026-12-23T07:01:00Z')"
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            devs = fetch_registered_devices(cfg_path)
+            self.assertEqual(len(devs), 1)
+            self.assertTrue(devs[0]["active"])
+            self.assertTrue(revoke_registered_device(cfg_path, "dev-1"))
+            devs_after = fetch_registered_devices(cfg_path)
+            self.assertFalse(devs_after[0]["active"])
+
+            active_job = fetch_active_mobile_job(cfg_path)
+            self.assertIsNotNone(active_job)
+            assert active_job is not None
+            self.assertEqual(active_job["project_id"], "miapp")
+
+            projs = discover_projects_for_gui(cfg_path)
+            self.assertEqual(len(projs), 1)
+            self.assertFalse(projs[0]["excluded"])
+            toggle_project_excluded(cfg_path, "MiApp", exclude=True)
+            self.assertTrue(discover_projects_for_gui(cfg_path)[0]["excluded"])
+            self.assertEqual(resolve_project_path_for_activity(cfg_path, "miapp"), proj_a.resolve())
 
 
 if __name__ == "__main__":

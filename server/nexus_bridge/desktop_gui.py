@@ -1,14 +1,14 @@
-"""Aplicación de escritorio de Nexus IA para Windows 11 (v1.5.0 — Diseño moderno tipo móvil + Standalone).
+"""Aplicación de escritorio de Nexus IA para Windows 11 (v1.6.0 — Centro de mando completo + Standalone).
 
 Características principales:
-1. Interfaz oscura moderna con CustomTkinter (idéntica en estética a Nexus IA Mobile: fondo azul noche,
-   tarjetas redondeadas, acentos violeta y azul eléctrico, 3 pestañas limpias y barra de progreso en actualizaciones).
-2. Túnel HTTPS/WSS privado embebido (tsnet-windows.exe) sin necesidad de instalar Tailscale externo,
-   con auto-detección y relanzado automático si el proceso no está activo.
-3. Código QR con corrección de errores H (30%) y logo oficial de Nexus IA en el centro, siempre completo
-   y con ventana ampliable.
-4. Bandeja del sistema (junto al reloj de Windows) + pestaña «Actividad móvil» con resúmenes copiables.
-5. Asistente guiado de 4 pasos en la primera ejecución (y accesible en cualquier momento).
+1. Interfaz oscura moderna con CustomTkinter (estética idéntica a Nexus IA Mobile, 4 pestañas limpias:
+   Inicio · Proyectos · Vincular · Actividad).
+2. Monitor en vivo del trabajo móvil activo con botón «Cancelar» directo desde Windows.
+3. Gestor visual de proyectos (activar/desactivar continuidad con Desktop y visibilidad móvil en 1 clic).
+4. Gestión completa de dispositivos vinculados (nombre, última conexión y revocación en 1 clic) + QR con logo.
+5. Tarjetas de Actividad móvil con botones «Abrir carpeta» y «Copiar resumen».
+6. Interruptor real de inicio automático con Windows, comprobación automática y manual de actualizaciones
+   con barra de seguimiento, diagnóstico en 1 clic y reinicio rápido de servicios.
 """
 
 from __future__ import annotations
@@ -34,7 +34,9 @@ from tkinter import filedialog, messagebox
 from typing import Any
 
 from . import __version__
+from .continuity import CONTEXT_REL_PATH, ContinuityManager, RULE_REL_PATH
 from .database import BridgeDatabase
+from .project_discovery import SKIP_DISCOVERY_NAMES, is_reparse_or_symlink, slugify_project_id
 
 
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Prevenpyme/nexus-ia/releases/latest"
@@ -55,6 +57,7 @@ SUCCESS_GREEN_HOVER = "#059669"
 WARNING_AMBER = "#F59E0B"
 WARNING_AMBER_HOVER = "#D97706"
 DANGER_RED = "#EF4444"
+DANGER_RED_HOVER = "#DC2626"
 TEXT_PRIMARY = "#F8FAFC"
 TEXT_MUTED = "#94A3B8"
 
@@ -412,21 +415,54 @@ def detect_private_tunnel_info(
     }
 
 
-def ensure_tailscale_serve_configured(port: int = 8765) -> tuple[bool, str]:
-    exe = shutil.which("tailscale")
-    if not exe:
-        return False, "Tailscale externo no está instalado. Usa el túnel privado embebido."
+def is_autostart_enabled() -> bool:
+    """Comprueba en Windows Task Scheduler si la tarea `NexusIABridge` está registrada."""
     try:
         proc = subprocess.run(
-            [exe, "serve", "--bg", "--https=443", f"http://127.0.0.1:{port}"],
+            ["schtasks", "/Query", "/TN", "NexusIABridge"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def set_autostart_enabled(enable: bool, cfg_path: Path) -> tuple[bool, str]:
+    """Activa o desactiva la tarea programada de inicio automático con Windows 11."""
+    try:
+        if enable:
+            if getattr(sys, "frozen", False):
+                target = f'"{sys.executable}" --tray'
+            else:
+                target = f'"{sys.executable}" -m nexus_bridge.main "{cfg_path}"'
+            cmd = [
+                "schtasks",
+                "/Create",
+                "/TN",
+                "NexusIABridge",
+                "/TR",
+                target,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "LIMITED",
+                "/F",
+            ]
+        else:
+            cmd = ["schtasks", "/Delete", "/TN", "NexusIABridge", "/F"]
+        proc = subprocess.run(
+            cmd,
             capture_output=True,
             text=True,
             timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
-            return True, "Tailscale Serve HTTPS (privado) activado."
-        return False, (proc.stderr or proc.stdout or "Error configurando Tailscale Serve").strip()
+            return True, "Inicio automático activado." if enable else "Inicio automático desactivado."
+        return False, (proc.stderr or proc.stdout or "Error modificando tarea programada").strip()
     except Exception as exc:
         return False, str(exc)
 
@@ -490,7 +526,7 @@ def _find_nexus_icon_path() -> Path | None:
     return None
 
 
-def build_qr_pil_image(payload_text: str, size_px: int = 220, logo_path: Path | None = None) -> Any:
+def build_qr_pil_image(payload_text: str, size_px: int = 210, logo_path: Path | None = None) -> Any:
     """Genera una imagen PIL cuadrada del QR con corrección de error H (30%) y logo Nexus IA centrado."""
     import qrcode
     from PIL import Image, ImageDraw
@@ -532,10 +568,227 @@ def build_qr_pil_image(payload_text: str, size_px: int = 220, logo_path: Path | 
     return img.convert("RGB")
 
 
-def build_qr_photo_image(payload_text: str, size_px: int = 220) -> Any:
+def build_qr_photo_image(payload_text: str, size_px: int = 210) -> Any:
     from PIL import ImageTk
 
     return ImageTk.PhotoImage(build_qr_pil_image(payload_text, size_px=size_px))
+
+
+def fetch_registered_devices(cfg_path: Path) -> list[dict[str, Any]]:
+    """Lista los dispositivos móviles vinculados en `authorized_devices` (activos primero)."""
+    try:
+        cfg = load_json_config(cfg_path)
+        db_path = resolve_db_path(cfg, cfg_path)
+        if not db_path.exists():
+            return []
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "authorized_devices" not in tables:
+                return []
+            rows = con.execute(
+                """
+                SELECT id, name, transport, created_at, last_seen_at, revoked_at
+                FROM authorized_devices
+                ORDER BY (revoked_at IS NOT NULL) ASC, COALESCE(last_seen_at, created_at) DESC
+                LIMIT 20
+                """
+            ).fetchall()
+            return [
+                {
+                    "id": str(r["id"]),
+                    "name": str(r["name"] or "Dispositivo"),
+                    "transport": str(r["transport"] or ""),
+                    "created_at": str(r["created_at"] or ""),
+                    "last_seen_at": str(r["last_seen_at"] or ""),
+                    "revoked_at": str(r["revoked_at"] or ""),
+                    "active": not bool(r["revoked_at"]),
+                }
+                for r in rows
+            ]
+        finally:
+            con.close()
+    except Exception:
+        return []
+
+
+def revoke_registered_device(cfg_path: Path, device_id: str) -> bool:
+    """Revoca inmediatamente un dispositivo vinculado en SQLite y registra auditoría."""
+    cfg = load_json_config(cfg_path)
+    db_path = resolve_db_path(cfg, cfg_path)
+
+    async def _op() -> bool:
+        db = BridgeDatabase(db_path)
+        await db.initialize()
+        try:
+            res = await db.revoke_device(device_id)
+            if res:
+                await db.record_audit(
+                    "device_revoked",
+                    "ok",
+                    actor="windows-desktop-gui",
+                    resource_type="device",
+                    resource_id=device_id,
+                    details={"device_name": res.get("name", "")},
+                )
+            return res is not None
+        finally:
+            await db.close()
+
+    return asyncio.run(_op())
+
+
+def fetch_active_mobile_job(cfg_path: Path) -> dict[str, Any] | None:
+    """Devuelve el trabajo móvil actualmente en ejecución, en cola o esperando autorización."""
+    try:
+        cfg = load_json_config(cfg_path)
+        db_path = resolve_db_path(cfg, cfg_path)
+        if not db_path.exists():
+            return None
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "jobs" not in tables:
+                return None
+            row = con.execute(
+                """
+                SELECT id, project_id, status, instruction_text, created_at
+                FROM jobs
+                WHERE status IN ('running', 'waiting_approval', 'queued')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": str(row["id"]),
+                "project_id": str(row["project_id"] or "proyecto"),
+                "status": str(row["status"] or "running"),
+                "instruction_text": str(row["instruction_text"] or ""),
+                "created_at": str(row["created_at"] or ""),
+            }
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def cancel_active_job_local(cfg_path: Path, job_id: str) -> tuple[bool, str]:
+    """Solicita al Bridge local cancelar un trabajo en ejecución (usando el token maestro local)."""
+    cfg = load_json_config(cfg_path)
+    port = int(cfg.get("port") or 8765)
+    token_file = Path(os.environ.get("NEXUS_IA_API_TOKEN_FILE") or (default_data_dir() / "bridge.token"))
+    token = token_file.read_text(encoding="utf-8").strip() if token_file.exists() else ""
+    if token:
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/jobs/{job_id}/cancel",
+                method="POST",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                data=b"{}",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Solicitud de cancelación enviada al agente."
+        except Exception as exc:
+            return False, f"No se pudo cancelar en el Bridge: {exc}"
+    return False, "No se encontró el token local del Bridge."
+
+
+def discover_projects_for_gui(cfg_path: Path) -> list[dict[str, Any]]:
+    """Lista los proyectos dentro de `authorized_roots` indicando continuidad y exclusión."""
+    cfg = load_json_config(cfg_path)
+    roots = cfg.get("authorized_roots") or []
+    excluded_raw = {str(x).strip().lower() for x in (cfg.get("excluded_projects") or []) if str(x).strip()}
+    seen: set[str] = set()
+    projects: list[dict[str, Any]] = []
+
+    for root_str in roots:
+        root_path = Path(str(root_str))
+        if not root_path.exists() or not root_path.is_dir():
+            continue
+        try:
+            entries = sorted(root_path.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if entry.name.startswith(".") or entry.name.lower() in SKIP_DISCOVERY_NAMES:
+                continue
+            if is_reparse_or_symlink(entry):
+                continue
+            canon = str(entry.resolve())
+            if canon.lower() in seen:
+                continue
+            seen.add(canon.lower())
+            slug = slugify_project_id(entry.name)
+            is_excl = (
+                entry.name.lower() in excluded_raw
+                or slug.lower() in excluded_raw
+                or canon.replace("\\", "/").lower() in excluded_raw
+            )
+            cont_ok = (entry / CONTEXT_REL_PATH).exists() and (entry / RULE_REL_PATH).exists()
+            projects.append(
+                {
+                    "name": entry.name,
+                    "slug": slug,
+                    "path": canon,
+                    "excluded": is_excl,
+                    "continuity_enabled": cont_ok,
+                }
+            )
+    return projects
+
+
+def toggle_project_excluded(cfg_path: Path, project_name: str, exclude: bool) -> None:
+    cfg = load_json_config(cfg_path)
+    excl = [str(x) for x in (cfg.get("excluded_projects") or [])]
+    slug = slugify_project_id(project_name)
+    cleaned = [x for x in excl if x.lower() not in (project_name.lower(), slug.lower())]
+    if exclude:
+        cleaned.append(project_name)
+    cfg["excluded_projects"] = cleaned
+    save_json_config(cfg_path, cfg)
+
+
+def toggle_project_continuity(project_path: Path, project_name: str, enable: bool) -> dict[str, Any]:
+    """Activa o desactiva la continuidad oficial (.nexus/CONTEXTO.md + regla Desktop) en un proyecto."""
+
+    async def _op() -> dict[str, Any]:
+        mgr = ContinuityManager(server_token=None)
+        if enable:
+            return await mgr.activate(
+                project_path,
+                project_name=project_name,
+                project_description=f"Proyecto {project_name} gestionado con Nexus IA.",
+                install_workspace_hook=True,
+            )
+        return await mgr.deactivate(project_path, restore_backup=True, remove_context_files=False)
+
+    return asyncio.run(_op())
+
+
+def resolve_project_path_for_activity(cfg_path: Path, project_id: str) -> Path | None:
+    """Resuelve la carpeta local en Windows de un proyecto a partir de su `project_id`."""
+    target = project_id.strip().lower()
+    if not target:
+        return None
+    for proj in discover_projects_for_gui(cfg_path):
+        if proj["slug"].lower() == target or proj["name"].lower() == target:
+            p = Path(proj["path"])
+            if p.exists():
+                return p
+    cfg = load_json_config(cfg_path)
+    for ap in cfg.get("allowed_projects") or []:
+        if isinstance(ap, dict) and str(ap.get("id") or "").lower() == target:
+            p = Path(str(ap.get("path") or ""))
+            if p.exists():
+                return p
+    return None
 
 
 def fetch_recent_mobile_activity(cfg_path: Path, limit: int = 8) -> list[dict[str, Any]]:
@@ -620,8 +873,30 @@ def format_mobile_summary_for_clipboard(item: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def run_quick_diagnostics(cfg_path: Path) -> dict[str, Any]:
+    """Ejecuta una comprobación rápida de salud sin exponer secretos."""
+    cfg = load_json_config(cfg_path)
+    port = int(cfg.get("port") or 8765)
+    agy_ok, agy_ver = detect_agy_installed()
+    bridge_ok = is_port_open("127.0.0.1", port)
+    ts_info = detect_private_tunnel_info(check_process=True)
+    db_path = resolve_db_path(cfg, cfg_path)
+    return {
+        "version": __version__,
+        "agy_ok": agy_ok,
+        "agy_ver": agy_ver,
+        "bridge_ok": bridge_ok,
+        "bridge_port": port,
+        "tunnel_ok": bool(ts_info.get("connected")),
+        "tunnel_mode": ts_info.get("mode", "none"),
+        "tunnel_dns": ts_info.get("dns_name", ""),
+        "db_exists": db_path.exists(),
+        "autostart_enabled": is_autostart_enabled(),
+    }
+
+
 class NexusDesktopApp:
-    """Interfaz moderna de Nexus IA para Windows 11 (CustomTkinter · estética móvil + System Tray)."""
+    """Interfaz moderna de Nexus IA para Windows 11 (CustomTkinter · 4 pestañas + System Tray)."""
 
     def __init__(self, start_minimized: bool = False) -> None:
         import customtkinter as ctk
@@ -639,6 +914,8 @@ class NexusDesktopApp:
         self.agy_ok: bool = False
         self.agy_ver: str = ""
         self.bridge_running: bool = False
+        self.autostart_on: bool = False
+        self.active_job: dict[str, Any] | None = None
         self._opened_auth_url: str = ""
         self._current_view: str = "Inicio"
         self._wizard_step: int = 1
@@ -648,11 +925,12 @@ class NexusDesktopApp:
         self._qr_ctk_img: Any = None
         self._qr_popup_ctk_img: Any = None
         self._logo_ctk_img: Any = None
+        self._update_banner_visible: bool = False
 
         self.root = ctk.CTk()
         self.root.title(f"Nexus IA para Windows v{__version__}")
-        self.root.geometry("680x780")
-        self.root.minsize(660, 720)
+        self.root.geometry("700x800")
+        self.root.minsize(680, 740)
         self.root.configure(fg_color=BG_DARK)
         self._apply_window_icon()
 
@@ -681,7 +959,9 @@ class NexusDesktopApp:
         if start_minimized:
             self.root.withdraw()
 
-        threading.Thread(target=self._check_updates_async, daemon=True).start()
+        # Comprobación automática de actualizaciones al iniciar (y cada 4 horas mientras siga en bandeja)
+        self.check_updates_now(silent=True)
+        self._schedule_periodic_update_check()
         self._schedule_poll()
 
     def _apply_window_icon(self) -> None:
@@ -693,7 +973,6 @@ class NexusDesktopApp:
                 pass
 
     def _auto_heal_background_services(self) -> None:
-        """Arranca automáticamente el túnel embebido y el Bridge si ya estaban configurados y no están activos."""
         port = int(self.cfg.get("port") or 8765)
         if not is_port_open("127.0.0.1", port):
             self._start_bridge_silent()
@@ -721,6 +1000,7 @@ class NexusDesktopApp:
             menu = pystray.Menu(
                 pystray.MenuItem("Abrir Nexus IA", lambda _i, _it: self.root.after(0, self._restore_from_tray), default=True),
                 pystray.MenuItem("Actividad desde el móvil", lambda _i, _it: self.root.after(0, self._open_mobile_activity_from_tray)),
+                pystray.MenuItem("Buscar actualizaciones", lambda _i, _it: self.root.after(0, self._check_updates_from_tray)),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Salir", lambda _i, _it: self.root.after(0, self._quit_app)),
             )
@@ -748,7 +1028,11 @@ class NexusDesktopApp:
             except Exception:
                 pass
         self._restore_from_tray()
-        self.show_tab("Actividad móvil")
+        self.show_tab("Actividad")
+
+    def _check_updates_from_tray(self) -> None:
+        self._restore_from_tray()
+        self.check_updates_now(silent=False)
 
     def _quit_app(self) -> None:
         if self._tray_icon is not None:
@@ -768,7 +1052,6 @@ class NexusDesktopApp:
         self.container = ctk.CTkFrame(self.root, fg_color=BG_DARK)
         self.container.pack(fill="both", expand=True, padx=18, pady=16)
 
-        # Cabecera tipo app móvil
         header = ctk.CTkFrame(self.container, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
         header.pack(fill="x", pady=(0, 12))
 
@@ -805,7 +1088,7 @@ class NexusDesktopApp:
         )
         self.pill_badge.pack(side="right", padx=(8, 0))
 
-        # Tarjeta de actualización con barra de seguimiento (oculta hasta detectar nueva release)
+        # Tarjeta de actualización con barra de seguimiento
         self.update_card = ctk.CTkFrame(
             self.container,
             fg_color=SURFACE_ELEVATED,
@@ -850,13 +1133,13 @@ class NexusDesktopApp:
             text_color=ELECTRIC_BLUE,
         )
 
-        # Barra de navegación con 3 pestañas limpias + botón Asistente
-        nav_row = ctk.CTkFrame(self.container, fg_color="transparent")
-        nav_row.pack(fill="x", pady=(0, 12))
+        # Barra de navegación con 4 pestañas limpias + botón Asistente
+        self.nav_row = ctk.CTkFrame(self.container, fg_color="transparent")
+        self.nav_row.pack(fill="x", pady=(0, 12))
 
         self.nav_tabs = ctk.CTkSegmentedButton(
-            nav_row,
-            values=["Inicio", "Vincular móvil", "Actividad móvil"],
+            self.nav_row,
+            values=["Inicio", "Proyectos", "Vincular", "Actividad"],
             command=self.show_tab,
             fg_color=SURFACE_CARD,
             selected_color=VIOLET_PRIMARY,
@@ -871,9 +1154,9 @@ class NexusDesktopApp:
         self.nav_tabs.pack(side="left", fill="x", expand=True)
 
         self.wizard_btn = ctk.CTkButton(
-            nav_row,
+            self.nav_row,
             text="Asistente",
-            width=92,
+            width=86,
             height=36,
             corner_radius=12,
             fg_color=SURFACE_CARD,
@@ -886,11 +1169,9 @@ class NexusDesktopApp:
         )
         self.wizard_btn.pack(side="right", padx=(10, 0))
 
-        # Contenido principal intercambiable
         self.content = ctk.CTkFrame(self.container, fg_color="transparent")
         self.content.pack(fill="both", expand=True)
 
-        # Barra inferior discreta
         footer = ctk.CTkFrame(self.container, fg_color="transparent")
         footer.pack(fill="x", pady=(8, 0))
         self.status_bar = ctk.CTkLabel(
@@ -915,6 +1196,8 @@ class NexusDesktopApp:
             save_json_config(self.cfg_path, self.cfg)
         port = int(self.cfg.get("port") or 8765)
         self.bridge_running = is_port_open("127.0.0.1", port)
+        self.autostart_on = is_autostart_enabled()
+        self.active_job = fetch_active_mobile_job(self.cfg_path)
 
         auth_url = str(self.ts_info.get("auth_url") or "").strip()
         if auth_url and auth_url != self._opened_auth_url:
@@ -924,7 +1207,18 @@ class NexusDesktopApp:
         self._update_header_pill()
 
     def _update_header_pill(self) -> None:
-        if self.ts_info.get("connected") and self.bridge_running:
+        if self.active_job is not None:
+            self.pill_badge.configure(
+                text=f"⏳ Trabajando · {self.active_job['project_id']}",
+                text_color=ELECTRIC_BLUE,
+                fg_color="#0D223B",
+            )
+            if self._tray_icon is not None:
+                try:
+                    self._tray_icon.title = f"Nexus IA · Trabajando en {self.active_job['project_id']}…"
+                except Exception:
+                    pass
+        elif self.ts_info.get("connected") and self.bridge_running:
             mode_tag = "Standalone" if self.ts_info.get("mode") == "embedded" else "Tailscale"
             self.pill_badge.configure(text=f"● Conectado · {mode_tag}", text_color=SUCCESS_GREEN, fg_color="#0A2820")
         elif self.bridge_running:
@@ -938,16 +1232,24 @@ class NexusDesktopApp:
                 prev_conn = bool(self.ts_info.get("connected", False))
                 prev_peers = len(self.ts_info.get("peers") or [])
                 prev_bridge = self.bridge_running
+                prev_active_id = self.active_job["id"] if self.active_job else ""
+                prev_active_st = self.active_job["status"] if self.active_job else ""
+
                 self._refresh_data()
+                cur_active_id = self.active_job["id"] if self.active_job else ""
+                cur_active_st = self.active_job["status"] if self.active_job else ""
+
                 changed = (
                     bool(self.ts_info.get("connected", False)) != prev_conn
                     or len(self.ts_info.get("peers") or []) != prev_peers
                     or self.bridge_running != prev_bridge
+                    or cur_active_id != prev_active_id
+                    or cur_active_st != prev_active_st
                 )
                 if changed:
                     if self._current_view == "wizard":
                         self.show_wizard(self._wizard_step)
-                    elif self._current_view in ("Inicio", "Vincular móvil"):
+                    elif self._current_view in ("Inicio", "Vincular"):
                         self.show_tab(self._current_view)
 
                 latest = fetch_recent_mobile_activity(self.cfg_path, limit=1)
@@ -961,23 +1263,45 @@ class NexusDesktopApp:
                             except Exception:
                                 pass
                         self.status_bar.configure(
-                            text=f"Nuevo trabajo finalizado desde el móvil en {top['project_id']} · Revisa «Actividad móvil»",
+                            text=f"Nuevo trabajo finalizado desde el móvil en {top['project_id']} · Revisa «Actividad»",
                             text_color=SUCCESS_GREEN,
                         )
-                        if self._current_view == "Actividad móvil":
-                            self.show_tab("Actividad móvil")
+                        if self._current_view == "Actividad":
+                            self.show_tab("Actividad")
             except Exception:
                 pass
             self.root.after(2500, _tick)
 
         self.root.after(2500, _tick)
 
-    # ── Actualizaciones nativas con barra de seguimiento (igual que Android) ─
-    def _check_updates_async(self) -> None:
-        info = check_github_windows_update(__version__)
-        if info:
-            latest, url = info
-            self.root.after(0, lambda: self._show_update_banner(latest, url))
+    # ── Actualizaciones automáticas al inicio y periódicas + barra de progreso ─
+    def _schedule_periodic_update_check(self) -> None:
+        # Comprobar automáticamente cada 4 horas mientras permanezca en la bandeja del sistema
+        def _periodic() -> None:
+            self.check_updates_now(silent=True)
+            self.root.after(4 * 3600 * 1000, _periodic)
+
+        self.root.after(4 * 3600 * 1000, _periodic)
+
+    def check_updates_now(self, silent: bool = False) -> None:
+        if not silent:
+            self.status_bar.configure(text="Buscando actualizaciones de Nexus IA…", text_color=ELECTRIC_BLUE)
+
+        def _worker() -> None:
+            info = check_github_windows_update(__version__)
+            if info:
+                latest, url = info
+                self.root.after(0, lambda: self._show_update_banner(latest, url))
+            elif not silent:
+                self.root.after(
+                    0,
+                    lambda: self.status_bar.configure(
+                        text=f"Tienes la última versión disponible (v{__version__}).",
+                        text_color=SUCCESS_GREEN,
+                    ),
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _show_update_banner(self, latest: str, url: str) -> None:
         self.update_title_lbl.configure(text=f"Nueva versión v{latest} disponible para Windows")
@@ -986,7 +1310,14 @@ class NexusDesktopApp:
             state="normal",
             command=lambda: self._download_and_install_update(latest, url),
         )
-        self.update_card.pack(fill="x", pady=(0, 12), before=self.nav_tabs.master)
+        if not self._update_banner_visible:
+            self.update_card.pack(fill="x", pady=(0, 12), before=self.nav_row)
+            self._update_banner_visible = True
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.title = f"Nexus IA · Actualización v{latest} disponible"
+            except Exception:
+                pass
 
     def _download_and_install_update(self, latest: str, url: str) -> None:
         if not url.startswith("https://") or not url.lower().endswith(".exe"):
@@ -1035,22 +1366,74 @@ class NexusDesktopApp:
         self.update_progress_bar.set(fraction)
         self.update_progress_lbl.configure(text=text, text_color=ELECTRIC_BLUE)
 
-    # ── Navegación por pestañas (Inicio · Vincular móvil · Actividad móvil) ─
+    # ── Navegación por pestañas (Inicio · Proyectos · Vincular · Actividad) ─
     def show_tab(self, tab_name: str) -> None:
         self._current_view = tab_name
         self.nav_tabs.set(tab_name)
         self._clear_content()
         if tab_name == "Inicio":
             self._build_home_tab()
-        elif tab_name == "Vincular móvil":
+        elif tab_name == "Proyectos":
+            self._build_projects_tab()
+        elif tab_name == "Vincular":
             self._build_pair_tab()
         else:
             self._build_activity_tab()
 
+    # ── 1. Pestaña Inicio ───────────────────────────────────────────────────
     def _build_home_tab(self) -> None:
         ctk = self.ctk
-        # 1. Tarjeta de estado del sistema
-        card_sys = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        scroll = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+
+        # Monitor en vivo si hay un trabajo móvil en marcha
+        if self.active_job is not None:
+            job = self.active_job
+            live_card = ctk.CTkFrame(
+                scroll,
+                fg_color="#0D223B",
+                corner_radius=16,
+                border_width=1,
+                border_color=ELECTRIC_BLUE,
+            )
+            live_card.pack(fill="x", pady=(0, 12))
+            lrow = ctk.CTkFrame(live_card, fg_color="transparent")
+            lrow.pack(fill="x", padx=14, pady=12)
+            lcol = ctk.CTkFrame(lrow, fg_color="transparent")
+            lcol.pack(side="left", fill="x", expand=True)
+            st_lbl = {"running": "En ejecución", "waiting_approval": "Esperando autorización", "queued": "En cola"}.get(job["status"], job["status"])
+            ctk.CTkLabel(
+                lcol,
+                text=f"⏳ Trabajo móvil activo · {job['project_id']} ({st_lbl})",
+                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+                text_color=ELECTRIC_BLUE,
+            ).pack(anchor="w")
+            instr = job["instruction_text"]
+            if len(instr) > 120:
+                instr = instr[:117] + "…"
+            if instr:
+                ctk.CTkLabel(
+                    lcol,
+                    text=instr,
+                    font=ctk.CTkFont(family="Segoe UI", size=11),
+                    text_color=TEXT_PRIMARY,
+                    wraplength=470,
+                    justify="left",
+                ).pack(anchor="w", pady=(2, 0))
+            ctk.CTkButton(
+                lrow,
+                text="Cancelar",
+                width=92,
+                height=34,
+                corner_radius=10,
+                fg_color=DANGER_RED,
+                hover_color=DANGER_RED_HOVER,
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                command=lambda jid=job["id"]: self._cancel_active_job(jid),
+            ).pack(side="right", padx=(10, 0))
+
+        # Tarjeta 1: Estado del sistema + Diagnóstico + Reiniciar servicios
+        card_sys = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
         card_sys.pack(fill="x", pady=(0, 12))
 
         top_sys = ctk.CTkFrame(card_sys, fg_color="transparent")
@@ -1061,10 +1444,25 @@ class NexusDesktopApp:
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=VIOLET_BRIGHT,
         ).pack(side="left")
+
+        sys_btns = ctk.CTkFrame(top_sys, fg_color="transparent")
+        sys_btns.pack(side="right")
         ctk.CTkButton(
-            top_sys,
+            sys_btns,
+            text="Diagnóstico",
+            width=92,
+            height=28,
+            corner_radius=10,
+            fg_color=SURFACE_ELEVATED,
+            hover_color="#233154",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._show_diagnostics_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            sys_btns,
             text="Actualizar",
-            width=90,
+            width=84,
             height=28,
             corner_radius=10,
             fg_color=SURFACE_ELEVATED,
@@ -1072,7 +1470,7 @@ class NexusDesktopApp:
             text_color=ELECTRIC_BLUE,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self.refresh_status,
-        ).pack(side="right")
+        ).pack(side="left")
 
         self._status_row(
             card_sys,
@@ -1100,14 +1498,39 @@ class NexusDesktopApp:
             action_text=None if self.bridge_running else "Iniciar Bridge",
             action_cmd=None if self.bridge_running else self.start_bridge,
         )
-        ctk.CTkFrame(card_sys, fg_color="transparent", height=6).pack()
 
-        # 2. Carpeta de proyectos autorizada
-        card_proj = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        # Botón discreto de Reiniciar servicios
+        restart_row = ctk.CTkFrame(card_sys, fg_color="transparent")
+        restart_row.pack(fill="x", padx=16, pady=(6, 12))
+        ctk.CTkButton(
+            restart_row,
+            text="Reiniciar servicios en 1 clic",
+            height=30,
+            corner_radius=10,
+            fg_color=SURFACE_ELEVATED,
+            hover_color="#233154",
+            text_color=WARNING_AMBER,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._restart_services_clicked,
+        ).pack(side="left")
+        ctk.CTkButton(
+            restart_row,
+            text="Buscar actualizaciones",
+            height=30,
+            corner_radius=10,
+            fg_color=SURFACE_ELEVATED,
+            hover_color="#233154",
+            text_color=ELECTRIC_BLUE,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=lambda: self.check_updates_now(silent=False),
+        ).pack(side="right")
+
+        # Tarjeta 2: Carpeta de proyectos autorizada
+        card_proj = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
         card_proj.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(
             card_proj,
-            text="Carpeta de proyectos autorizada",
+            text="Carpeta raíz de proyectos",
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=VIOLET_BRIGHT,
         ).pack(anchor="w", padx=16, pady=(14, 4))
@@ -1118,7 +1541,7 @@ class NexusDesktopApp:
             font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=TEXT_PRIMARY,
             justify="left",
-            wraplength=600,
+            wraplength=580,
         ).pack(anchor="w", padx=16, pady=(0, 10))
         ctk.CTkButton(
             card_proj,
@@ -1132,47 +1555,32 @@ class NexusDesktopApp:
             command=self.choose_project_root,
         ).pack(anchor="w", padx=16, pady=(0, 14))
 
-        # 3. Arranque y bandeja de Windows
-        card_sys_actions = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
-        card_sys_actions.pack(fill="x")
-        ctk.CTkLabel(
-            card_sys_actions,
-            text="Segundo plano y arranque automático",
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            text_color=VIOLET_BRIGHT,
-        ).pack(anchor="w", padx=16, pady=(14, 4))
-        ctk.CTkLabel(
-            card_sys_actions,
-            text="Nexus IA funciona en la bandeja del sistema (junto al reloj) para mantener el túnel y avisarte al terminar trabajos desde el móvil.",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=TEXT_MUTED,
-            justify="left",
-            wraplength=600,
-        ).pack(anchor="w", padx=16, pady=(0, 10))
-
-        act_row = ctk.CTkFrame(card_sys_actions, fg_color="transparent")
-        act_row.pack(fill="x", padx=16, pady=(0, 14))
-        ctk.CTkButton(
-            act_row,
-            text="Activar inicio automático Windows",
-            height=36,
-            corner_radius=10,
-            fg_color=VIOLET_PRIMARY,
-            hover_color=VIOLET_HOVER,
+        # Tarjeta 3: Interruptor real de inicio automático + bandeja
+        card_auto = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        card_auto.pack(fill="x")
+        arow = ctk.CTkFrame(card_auto, fg_color="transparent")
+        arow.pack(fill="x", padx=16, pady=14)
+        self.autostart_var = ctk.BooleanVar(value=self.autostart_on)
+        ctk.CTkSwitch(
+            arow,
+            text="Iniciar con Windows en la bandeja" + (" (Activado)" if self.autostart_on else " (Desactivado)"),
+            variable=self.autostart_var,
+            progress_color=SUCCESS_GREEN,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=self.install_autostart,
-        ).pack(side="left", padx=(0, 8))
+            text_color=SUCCESS_GREEN if self.autostart_on else TEXT_PRIMARY,
+            command=self._toggle_autostart_switch,
+        ).pack(side="left")
         ctk.CTkButton(
-            act_row,
-            text="Minimizar a la bandeja",
-            height=36,
+            arow,
+            text="Minimizar a bandeja",
+            height=32,
             corner_radius=10,
             fg_color=SURFACE_ELEVATED,
             hover_color="#233154",
             text_color=ELECTRIC_BLUE,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._minimize_to_tray,
-        ).pack(side="left")
+        ).pack(side="right")
 
     def _status_row(
         self,
@@ -1187,29 +1595,18 @@ class NexusDesktopApp:
         ctk = self.ctk
         row = ctk.CTkFrame(parent, fg_color=SURFACE_ELEVATED, corner_radius=12)
         row.pack(fill="x", padx=14, pady=4)
-        dot_color = SUCCESS_GREEN if ok else WARNING_AMBER
         ctk.CTkLabel(
             row,
             text="●",
             font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=dot_color,
+            text_color=SUCCESS_GREEN if ok else WARNING_AMBER,
             width=22,
         ).pack(side="left", padx=(10, 4), pady=8)
 
         text_col = ctk.CTkFrame(row, fg_color="transparent")
         text_col.pack(side="left", fill="x", expand=True, pady=8)
-        ctk.CTkLabel(
-            text_col,
-            text=title,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            text_col,
-            text=detail,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=TEXT_MUTED,
-        ).pack(anchor="w")
+        ctk.CTkLabel(text_col, text=title, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w")
+        ctk.CTkLabel(text_col, text=detail, font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(anchor="w")
 
         if action_text and action_cmd:
             ctk.CTkButton(
@@ -1224,9 +1621,100 @@ class NexusDesktopApp:
                 command=action_cmd,
             ).pack(side="right", padx=10)
 
+    # ── 2. Pestaña Proyectos (Continuidad + Exclusiones en 1 clic) ──────────
+    def _build_projects_tab(self) -> None:
+        ctk = self.ctk
+        top = ctk.CTkFrame(self.content, fg_color="transparent")
+        top.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(
+            top,
+            text="Proyectos detectados · Continuidad Desktop y visibilidad móvil",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=ELECTRIC_BLUE,
+        ).pack(side="left")
+        ctk.CTkButton(
+            top,
+            text="Actualizar",
+            width=84,
+            height=28,
+            corner_radius=10,
+            fg_color=SURFACE_CARD,
+            hover_color=SURFACE_ELEVATED,
+            text_color=ELECTRIC_BLUE,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=lambda: self.show_tab("Proyectos"),
+        ).pack(side="right")
+
+        projects = discover_projects_for_gui(self.cfg_path)
+        if not projects:
+            empty = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+            empty.pack(fill="x", pady=8)
+            ctk.CTkLabel(
+                empty,
+                text="No se encontraron proyectos en las carpetas raíz autorizadas.",
+                font=ctk.CTkFont(family="Segoe UI", size=12),
+                text_color=TEXT_MUTED,
+            ).pack(anchor="w", padx=16, pady=18)
+            return
+
+        scroll = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+
+        for proj in projects:
+            card = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=14, border_width=1, border_color=BORDER_SUBTLE)
+            card.pack(fill="x", pady=4)
+
+            row1 = ctk.CTkFrame(card, fg_color="transparent")
+            row1.pack(fill="x", padx=14, pady=(10, 4))
+            ctk.CTkLabel(
+                row1,
+                text=proj["name"],
+                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+                text_color=TEXT_PRIMARY if not proj["excluded"] else TEXT_MUTED,
+            ).pack(side="left")
+            ctk.CTkButton(
+                row1,
+                text="Abrir carpeta",
+                width=96,
+                height=26,
+                corner_radius=8,
+                fg_color=SURFACE_ELEVATED,
+                hover_color="#233154",
+                text_color=ELECTRIC_BLUE,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=lambda p=proj["path"]: self._open_folder_in_explorer(Path(p)),
+            ).pack(side="right")
+
+            row2 = ctk.CTkFrame(card, fg_color="transparent")
+            row2.pack(fill="x", padx=14, pady=(2, 10))
+
+            cont_var = ctk.BooleanVar(value=proj["continuity_enabled"])
+            ctk.CTkSwitch(
+                row2,
+                text="Continuidad Desktop",
+                variable=cont_var,
+                progress_color=VIOLET_PRIMARY,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                command=lambda p=proj, v=cont_var: self._on_toggle_continuity(p, v.get()),
+            ).pack(side="left", padx=(0, 18))
+
+            vis_var = ctk.BooleanVar(value=not proj["excluded"])
+            ctk.CTkSwitch(
+                row2,
+                text="Visible en móvil",
+                variable=vis_var,
+                progress_color=SUCCESS_GREEN,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                command=lambda p=proj, v=vis_var: self._on_toggle_visible(p, v.get()),
+            ).pack(side="left")
+
+    # ── 3. Pestaña Vincular (QR + Dispositivos vinculados con Revocar) ──────
     def _build_pair_tab(self) -> None:
         ctk = self.ctk
-        card_qr = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        scroll = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
+        scroll.pack(fill="both", expand=True)
+
+        card_qr = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
         card_qr.pack(fill="x", pady=(0, 12))
 
         ctk.CTkLabel(
@@ -1240,7 +1728,7 @@ class NexusDesktopApp:
             text="Abre Nexus IA en tu móvil → Ajustes → Detalles → «Escanear código QR de Nexus IA Windows».",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
-            wraplength=600,
+            wraplength=580,
         ).pack(anchor="w", padx=16, pady=(0, 10))
 
         qr_box = ctk.CTkFrame(card_qr, fg_color="#FFFFFF", corner_radius=16)
@@ -1249,7 +1737,7 @@ class NexusDesktopApp:
         self.qr_label.pack()
 
         qr_btns = ctk.CTkFrame(card_qr, fg_color="transparent")
-        qr_btns.pack(pady=(0, 12))
+        qr_btns.pack(pady=(0, 8))
         ctk.CTkButton(
             qr_btns,
             text="Regenerar QR (5 min)",
@@ -1273,23 +1761,74 @@ class NexusDesktopApp:
         ).pack(side="left", padx=6)
 
         self.lbl_qr_info = ctk.CTkLabel(card_qr, text="", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED)
-        self.lbl_qr_info.pack(pady=(0, 10))
+        self.lbl_qr_info.pack(pady=(0, 12))
 
-        # Tarjeta de dispositivos móviles autorizados
-        card_devs = ctk.CTkFrame(self.content, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
-        card_devs.pack(fill="x")
+        # Dispositivos vinculados en SQLite (con botón Revocar en 1 clic)
+        card_reg = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        card_reg.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(
-            card_devs,
-            text="Móviles autorizados en tu red privada",
+            card_reg,
+            text="Dispositivos vinculados (tokens individuales)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=VIOLET_BRIGHT,
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        devices = fetch_registered_devices(self.cfg_path)
+        if not devices:
+            ctk.CTkLabel(
+                card_reg,
+                text="Aún no hay dispositivos aprovisionados por QR.",
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=TEXT_MUTED,
+            ).pack(anchor="w", padx=16, pady=(0, 12))
+        else:
+            for dev in devices[:6]:
+                drow = ctk.CTkFrame(card_reg, fg_color=SURFACE_ELEVATED, corner_radius=10)
+                drow.pack(fill="x", padx=14, pady=3)
+                dcol = ctk.CTkFrame(drow, fg_color="transparent")
+                dcol.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+                seen = (dev["last_seen_at"] or dev["created_at"] or "").replace("T", " ").replace("Z", "")
+                st_txt = "Activo" if dev["active"] else "Revocado"
+                ctk.CTkLabel(
+                    dcol,
+                    text=f"{'●' if dev['active'] else '○'} {dev['name']} ({st_txt})",
+                    font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                    text_color=SUCCESS_GREEN if dev["active"] else TEXT_MUTED,
+                ).pack(anchor="w")
+                ctk.CTkLabel(
+                    dcol,
+                    text=f"Última actividad: {seen or '—'}",
+                    font=ctk.CTkFont(family="Segoe UI", size=10),
+                    text_color=TEXT_MUTED,
+                ).pack(anchor="w")
+                if dev["active"]:
+                    ctk.CTkButton(
+                        drow,
+                        text="Revocar",
+                        width=76,
+                        height=28,
+                        corner_radius=8,
+                        fg_color=DANGER_RED,
+                        hover_color=DANGER_RED_HOVER,
+                        font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                        command=lambda d=dev: self._revoke_device_clicked(d),
+                    ).pack(side="right", padx=10)
+            ctk.CTkFrame(card_reg, fg_color="transparent", height=8).pack()
+
+        # Autorización de IPs de red privada
+        card_ips = ctk.CTkFrame(scroll, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        card_ips.pack(fill="x")
+        ctk.CTkLabel(
+            card_ips,
+            text="Nodos móviles en tu red privada",
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=VIOLET_BRIGHT,
         ).pack(anchor="w", padx=16, pady=(14, 4))
-
         ips = self.cfg.get("allowed_client_ips") or []
         ctk.CTkLabel(
-            card_devs,
-            text="Autorizados: " + (", ".join(ips) if ips else "Ninguno todavía"),
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            card_ips,
+            text="IPs autorizadas: " + (", ".join(ips) if ips else "Ninguna todavía"),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=SUCCESS_GREEN if ips else TEXT_MUTED,
         ).pack(anchor="w", padx=16, pady=(0, 8))
 
@@ -1300,9 +1839,9 @@ class NexusDesktopApp:
         ] or ["Sin nodos detectados todavía"]
         self.peer_var = ctk.StringVar(value=peer_labels[0])
 
-        peer_row = ctk.CTkFrame(card_devs, fg_color="transparent")
+        peer_row = ctk.CTkFrame(card_ips, fg_color="transparent")
         peer_row.pack(fill="x", padx=16, pady=(0, 14))
-        self.peer_menu = ctk.CTkOptionMenu(
+        ctk.CTkOptionMenu(
             peer_row,
             values=peer_labels,
             variable=self.peer_var,
@@ -1312,11 +1851,10 @@ class NexusDesktopApp:
             dropdown_fg_color=SURFACE_CARD,
             corner_radius=10,
             height=34,
-        )
-        self.peer_menu.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ).pack(side="left", fill="x", expand=True, padx=(0, 10))
         ctk.CTkButton(
             peer_row,
-            text="Autorizar móvil",
+            text="Autorizar IP",
             height=34,
             corner_radius=10,
             fg_color=SUCCESS_GREEN,
@@ -1328,6 +1866,7 @@ class NexusDesktopApp:
 
         self.generate_qr(silent=True)
 
+    # ── 4. Pestaña Actividad móvil (con Abrir carpeta + Copiar resumen) ─────
     def _build_activity_tab(self) -> None:
         ctk = self.ctk
         top = ctk.CTkFrame(self.content, fg_color="transparent")
@@ -1341,14 +1880,14 @@ class NexusDesktopApp:
         ctk.CTkButton(
             top,
             text="Actualizar",
-            width=90,
+            width=84,
             height=28,
             corner_radius=10,
             fg_color=SURFACE_CARD,
             hover_color=SURFACE_ELEVATED,
             text_color=ELECTRIC_BLUE,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            command=lambda: self.show_tab("Actividad móvil"),
+            command=lambda: self.show_tab("Actividad"),
         ).pack(side="right")
 
         items = fetch_recent_mobile_activity(self.cfg_path, limit=8)
@@ -1385,17 +1924,32 @@ class NexusDesktopApp:
                 font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
                 text_color=col,
             ).pack(side="left")
+
+            btns = ctk.CTkFrame(hrow, fg_color="transparent")
+            btns.pack(side="right")
             ctk.CTkButton(
-                hrow,
+                btns,
+                text="Abrir carpeta",
+                height=26,
+                width=94,
+                corner_radius=8,
+                fg_color=SURFACE_ELEVATED,
+                hover_color="#233154",
+                text_color=ELECTRIC_BLUE,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=lambda pid=item["project_id"]: self._open_project_by_id(pid),
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(
+                btns,
                 text="Copiar resumen",
                 height=26,
-                width=112,
+                width=106,
                 corner_radius=8,
                 fg_color=SURFACE_ELEVATED,
                 hover_color=VIOLET_PRIMARY,
                 font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
                 command=lambda it=item: self._copy_mobile_summary(it),
-            ).pack(side="right")
+            ).pack(side="left")
 
             if item["prompt"]:
                 pr = item["prompt"] if len(item["prompt"]) <= 180 else item["prompt"][:177] + "…"
@@ -1405,7 +1959,7 @@ class NexusDesktopApp:
                     font=ctk.CTkFont(family="Segoe UI", size=12),
                     text_color=TEXT_PRIMARY,
                     justify="left",
-                    wraplength=560,
+                    wraplength=580,
                 ).pack(anchor="w", padx=14, pady=(2, 2))
 
             sr = item["summary"] or item["error_message"] or "(Sin resumen textual)"
@@ -1416,10 +1970,10 @@ class NexusDesktopApp:
                 font=ctk.CTkFont(family="Segoe UI", size=11),
                 text_color=TEXT_MUTED,
                 justify="left",
-                wraplength=560,
+                wraplength=580,
             ).pack(anchor="w", padx=14, pady=(0, 12))
 
-    # ── Asistente guiado de 4 pasos (modernizado) ───────────────────────────
+    # ── Asistente guiado de 4 pasos ─────────────────────────────────────────
     def show_wizard(self, step: int) -> None:
         ctk = self.ctk
         self._current_view = "wizard"
@@ -1555,7 +2109,7 @@ class NexusDesktopApp:
                 command=lambda: self.show_tab("Inicio"),
             ).pack(side="right")
 
-    # ── Acciones comunes ────────────────────────────────────────────────────
+    # ── Acciones ────────────────────────────────────────────────────────────
     def refresh_status(self) -> None:
         self._refresh_data()
         if self._current_view == "wizard":
@@ -1564,6 +2118,85 @@ class NexusDesktopApp:
             self.show_tab(self._current_view)
         now = datetime.now().strftime("%H:%M:%S")
         self.status_bar.configure(text=f"Estado actualizado a las {now}", text_color=ELECTRIC_BLUE)
+
+    def _cancel_active_job(self, job_id: str) -> None:
+        if not messagebox.askyesno("Cancelar trabajo", "¿Quieres cancelar el trabajo móvil que está en ejecución?"):
+            return
+        ok, msg = cancel_active_job_local(self.cfg_path, job_id)
+        self.status_bar.configure(text=msg, text_color=SUCCESS_GREEN if ok else DANGER_RED)
+        self.root.after(1000, self.refresh_status)
+
+    def _show_diagnostics_dialog(self) -> None:
+        d = run_quick_diagnostics(self.cfg_path)
+        report = (
+            f"Nexus IA para Windows v{d['version']}\n"
+            f"• Google Antigravity: {'OK (' + d['agy_ver'] + ')' if d['agy_ok'] else 'No encontrado'}\n"
+            f"• Nexus IA Bridge (127.0.0.1:{d['bridge_port']}): {'Activo' if d['bridge_ok'] else 'Detenido'}\n"
+            f"• Túnel HTTPS privado: {'Conectado (' + d['tunnel_mode'] + ' · ' + d['tunnel_dns'] + ')' if d['tunnel_ok'] else 'Desconectado'}\n"
+            f"• Base de datos SQLite: {'OK' if d['db_exists'] else 'Pendiente'}\n"
+            f"• Inicio automático Windows: {'Activado' if d['autostart_enabled'] else 'Desactivado'}"
+        )
+        messagebox.showinfo("Diagnóstico de Nexus IA", report)
+
+    def _restart_services_clicked(self) -> None:
+        self.status_bar.configure(text="Reiniciando túnel embebido y comprobando Bridge…", text_color=WARNING_AMBER)
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "tsnet-windows.exe"],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+        port = int(self.cfg.get("port") or 8765)
+        state_file = embedded_tsnet_state_dir() / "tailscaled.state"
+        if state_file.exists():
+            start_embedded_tsnet(port=port)
+        if not is_port_open("127.0.0.1", port):
+            self._start_bridge_silent()
+        self.root.after(2200, self.refresh_status)
+
+    def _toggle_autostart_switch(self) -> None:
+        want = bool(self.autostart_var.get())
+        ok, msg = set_autostart_enabled(want, self.cfg_path)
+        self.status_bar.configure(text=msg, text_color=SUCCESS_GREEN if ok else DANGER_RED)
+        self.refresh_status()
+
+    def _on_toggle_continuity(self, proj: dict[str, Any], enable: bool) -> None:
+        try:
+            toggle_project_continuity(Path(proj["path"]), proj["name"], enable)
+            verb = "activada" if enable else "desactivada"
+            self.status_bar.configure(text=f"Continuidad Desktop {verb} en {proj['name']}.", text_color=SUCCESS_GREEN)
+        except Exception as exc:
+            messagebox.showerror("Continuidad", str(exc))
+            self.show_tab("Proyectos")
+
+    def _on_toggle_visible(self, proj: dict[str, Any], visible: bool) -> None:
+        toggle_project_excluded(self.cfg_path, proj["name"], exclude=not visible)
+        verb = "visible en el móvil" if visible else "ocultado del móvil"
+        self.status_bar.configure(text=f"Proyecto {proj['name']} {verb}.", text_color=ELECTRIC_BLUE)
+
+    def _revoke_device_clicked(self, dev: dict[str, Any]) -> None:
+        if not messagebox.askyesno("Revocar dispositivo", f"¿Revocar el acceso de «{dev['name']}»?\nTendrá que volver a escanear un QR para conectarse."):
+            return
+        ok = revoke_registered_device(self.cfg_path, dev["id"])
+        if ok:
+            self.status_bar.configure(text=f"Acceso revocado para {dev['name']}.", text_color=WARNING_AMBER)
+        self.show_tab("Vincular")
+
+    def _open_folder_in_explorer(self, path: Path) -> None:
+        if path.exists():
+            os.startfile(str(path))
+        else:
+            messagebox.showwarning("Carpeta no encontrada", f"No existe la ruta:\n{path}")
+
+    def _open_project_by_id(self, project_id: str) -> None:
+        p = resolve_project_path_for_activity(self.cfg_path, project_id)
+        if p:
+            self._open_folder_in_explorer(p)
+        else:
+            messagebox.showwarning("Proyecto", f"No se encontró la carpeta local para «{project_id}».")
 
     def start_embedded_tunnel(self) -> None:
         if self.ts_info.get("connected"):
@@ -1611,31 +2244,12 @@ class NexusDesktopApp:
         self._start_bridge_silent()
 
     def install_autostart(self) -> None:
-        try:
-            if getattr(sys, "frozen", False):
-                target = f'"{sys.executable}" --tray'
-            else:
-                target = f'"{sys.executable}" -m nexus_bridge.main "{self.cfg_path}"'
-            cmd = [
-                "schtasks",
-                "/Create",
-                "/TN",
-                "NexusIABridge",
-                "/TR",
-                target,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if proc.returncode == 0:
-                messagebox.showinfo("Inicio automático", "Nexus IA arrancará automáticamente en la bandeja al iniciar sesión en Windows 11.")
-            else:
-                messagebox.showwarning("Inicio automático", proc.stderr or proc.stdout)
-        except Exception as exc:
-            messagebox.showerror("Inicio automático", str(exc))
+        ok, msg = set_autostart_enabled(True, self.cfg_path)
+        if ok:
+            messagebox.showinfo("Inicio automático", msg)
+        else:
+            messagebox.showwarning("Inicio automático", msg)
+        self.refresh_status()
 
     def choose_project_root(self) -> None:
         folder = filedialog.askdirectory(title="Selecciona tu carpeta principal de proyectos")
@@ -1679,8 +2293,8 @@ class NexusDesktopApp:
             payload = create_qr_pairing_payload(self.cfg_path, https_url)
             raw_json = json.dumps(payload, separators=(",", ":"))
             self._last_qr_payload_json = raw_json
-            pil_img = build_qr_pil_image(raw_json, size_px=220)
-            self._qr_ctk_img = self.ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(220, 220))
+            pil_img = build_qr_pil_image(raw_json, size_px=210)
+            self._qr_ctk_img = self.ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(210, 210))
             self.qr_label.configure(image=self._qr_ctk_img, text="")
             self.lbl_qr_info.configure(text="Válido 5 min · un solo uso · logo Nexus IA verificado")
         except Exception as exc:
@@ -1749,7 +2363,6 @@ def launch_desktop_or_bridge(argv: list[str] | None = None) -> None:
 
         os.environ.setdefault("NEXUS_CONFIG_PATH", str(cfg_path))
         os.environ.setdefault("NEXUS_IA_LOG_FILE", str(default_data_dir() / "logs" / "bridge.log"))
-        # Argumento posicional exacto que espera nexus_bridge.main
         sys.argv = [sys.argv[0], str(cfg_path)]
         bridge_main()
         return
