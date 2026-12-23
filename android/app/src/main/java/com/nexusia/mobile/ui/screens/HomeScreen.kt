@@ -1,5 +1,6 @@
 package com.nexusia.mobile.ui.screens
 
+import android.content.Intent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -72,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -113,6 +115,7 @@ fun HomeScreen(
     onAuthorizeOnce: (String) -> Unit,
     onRejectApproval: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val vState = state.voiceState
     val diagnosis = state.connectivityDiagnosis
     val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
@@ -202,7 +205,7 @@ fun HomeScreen(
                         val (compactLabel, compactColor) = when {
                             !state.isConfigured -> "Sin configurar" to NexusColors.TextMuted
                             state.activeTransport == BridgeTransportKind.STANDALONE && state.tsnetStatus.connected && state.bridgeStatus != null ->
-                                "Conectado · Standalone" to NexusColors.SuccessGreen
+                                "Conectado" to NexusColors.SuccessGreen
                             state.bridgeStatus != null -> "Conectado" to NexusColors.SuccessGreen
                             state.activeTransport == BridgeTransportKind.STANDALONE && state.tsnetStatus.authUrl.isNotBlank() ->
                                 "Requiere autenticación en Ajustes" to NexusColors.WarningAmber
@@ -265,12 +268,39 @@ fun HomeScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                "1. Instala Nexus IA para Windows en tu PC (con Google Antigravity).\n" +
-                                    "2. Pulsa «Generar código QR de emparejamiento» en tu PC.\n" +
-                                    "3. Escanea el código QR aquí para configurar todo automáticamente.",
+                                "1. Instala Nexus IA gratis en tu PC Windows 11 (con Google Antigravity).\n" +
+                                    "2. Abre Nexus IA en Windows y sigue el asistente hasta ver el código QR.\n" +
+                                    "3. Pulsa «Escanear QR del PC» aquí abajo para vincular todo automáticamente.",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = NexusColors.TextPrimary,
                             )
+                            OutlinedButton(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(
+                                            Intent.EXTRA_SUBJECT,
+                                            "Descargar Nexus IA para Windows 11",
+                                        )
+                                        putExtra(
+                                            Intent.EXTRA_TEXT,
+                                            "Descarga e instala Nexus IA para Windows 11 (gratis) desde:\nhttps://github.com/Prevenpyme/nexus-ia/releases/latest",
+                                        )
+                                    }
+                                    context.startActivity(
+                                        Intent.createChooser(shareIntent, "Enviar enlace de Windows a tu PC"),
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, NexusColors.ElectricBlue),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text(
+                                    "Enviar enlace de Windows a mi PC",
+                                    color = NexusColors.ElectricBlue,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = onScanPairingQr,

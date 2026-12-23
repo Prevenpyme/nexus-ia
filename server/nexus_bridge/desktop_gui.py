@@ -41,6 +41,7 @@ from .project_discovery import SKIP_DISCOVERY_NAMES, is_reparse_or_symlink, slug
 
 
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Prevenpyme/nexus-ia/releases/latest"
+GITHUB_RELEASES_LATEST_URL = "https://github.com/Prevenpyme/nexus-ia/releases/latest"
 _ASSET_SEMVER_RE = re.compile(r"[vV]?(\d+\.\d+\.\d+)")
 
 # Paleta oficial Nexus IA (coincide con NexusColors de Android)
@@ -2058,6 +2059,17 @@ class NexusDesktopApp:
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=self.open_large_qr_popup,
         ).pack(side="left", padx=6)
+        ctk.CTkButton(
+            qr_btns,
+            text="Descargar app móvil (QR)",
+            height=34,
+            corner_radius=10,
+            fg_color=SURFACE_ELEVATED,
+            hover_color="#233154",
+            text_color=SUCCESS_GREEN,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self.open_android_download_qr_popup,
+        ).pack(side="left", padx=6)
 
         self.lbl_qr_info = ctk.CTkLabel(card_qr, text="", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED)
         self.lbl_qr_info.pack(pady=(0, 12))
@@ -2381,13 +2393,78 @@ class NexusDesktopApp:
                 command=self.choose_project_root,
             ).pack(anchor="w", padx=18)
         elif self._wizard_step == 3:
-            ctk.CTkLabel(card, text="3. Escanear QR desde Nexus IA Mobile", font=ctk.CTkFont(size=16, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w", padx=18)
+            ctk.CTkLabel(card, text="3. Instalar y vincular Nexus IA Mobile", font=ctk.CTkFont(size=16, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w", padx=18)
+            ctk.CTkLabel(
+                card,
+                text="Escanea este código desde Nexus IA Mobile (Inicio → Escanear QR del PC). Si aún no tienes la app móvil, pulsa el botón verde de abajo.",
+                font=ctk.CTkFont(size=11),
+                text_color=TEXT_MUTED,
+                wraplength=580,
+                justify="left",
+            ).pack(anchor="w", padx=18, pady=(2, 6))
             qr_box = ctk.CTkFrame(card, fg_color="#FFFFFF", corner_radius=16)
-            qr_box.pack(pady=12)
+            qr_box.pack(pady=6)
             self.qr_label = ctk.CTkLabel(qr_box, text="Generando QR…", text_color="#0F172A", padx=10, pady=10)
             self.qr_label.pack()
             self.lbl_qr_info = ctk.CTkLabel(card, text="", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED)
             self.lbl_qr_info.pack()
+
+            w3_btns = ctk.CTkFrame(card, fg_color="transparent")
+            w3_btns.pack(pady=(6, 6))
+            ctk.CTkButton(
+                w3_btns,
+                text="¿No tienes la app móvil? Descargar (QR)",
+                height=32,
+                corner_radius=10,
+                fg_color=SURFACE_ELEVATED,
+                hover_color="#233154",
+                text_color=SUCCESS_GREEN,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=self.open_android_download_qr_popup,
+            ).pack(side="left", padx=4)
+            ctk.CTkButton(
+                w3_btns,
+                text="Regenerar QR",
+                height=32,
+                corner_radius=10,
+                fg_color=SURFACE_ELEVATED,
+                hover_color="#233154",
+                text_color=ELECTRIC_BLUE,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=lambda: self.generate_qr(silent=False),
+            ).pack(side="left", padx=4)
+
+            peers = sort_mobile_peers_first(list(self.ts_info.get("peers") or []))
+            peer_labels = [
+                f"{p['ip']}  ({p['hostname']} · {p['os']}{' · en línea' if p['online'] else ''})"
+                for p in peers
+            ] or ["Cuando escanees el QR tu móvil aparecerá aquí"]
+            self.peer_var = ctk.StringVar(value=peer_labels[0])
+            w3_peer = ctk.CTkFrame(card, fg_color="transparent")
+            w3_peer.pack(fill="x", padx=18, pady=(4, 0))
+            ctk.CTkOptionMenu(
+                w3_peer,
+                values=peer_labels,
+                variable=self.peer_var,
+                fg_color=SURFACE_ELEVATED,
+                button_color=VIOLET_PRIMARY,
+                button_hover_color=VIOLET_HOVER,
+                dropdown_fg_color=SURFACE_CARD,
+                corner_radius=10,
+                height=32,
+            ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+            ctk.CTkButton(
+                w3_peer,
+                text="Autorizar móvil",
+                height=32,
+                corner_radius=10,
+                fg_color=SUCCESS_GREEN,
+                hover_color=SUCCESS_GREEN_HOVER,
+                text_color=BG_DARK,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=self.authorize_selected_peer,
+            ).pack(side="right")
+
             self.generate_qr(silent=True)
         else:
             ctk.CTkLabel(card, text="4. ¡Todo listo!", font=ctk.CTkFont(size=18, weight="bold"), text_color=SUCCESS_GREEN).pack(anchor="w", padx=18, pady=(6, 8))
@@ -2841,6 +2918,44 @@ class NexusDesktopApp:
         except Exception as exc:
             if not silent:
                 messagebox.showerror("Error generando QR", str(exc))
+
+    def open_android_download_qr_popup(self) -> None:
+        """Muestra un QR público para descargar la APK de Nexus IA Mobile desde la cámara normal del teléfono."""
+        ctk = self.ctk
+        win = ctk.CTkToplevel(self.root)
+        win.title("Descargar Nexus IA Mobile (Android)")
+        win.configure(fg_color=BG_DARK)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        pil_img = build_qr_pil_image(GITHUB_RELEASES_LATEST_URL, size_px=290)
+        self._qr_popup_ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(290, 290))
+        ctk.CTkLabel(
+            win,
+            text="Descarga Nexus IA Mobile en tu teléfono Android",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            win,
+            text="Escanea este código con la cámara normal de tu móvil para abrir la última versión e instalar el APK.",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=TEXT_MUTED,
+            wraplength=340,
+            justify="center",
+        ).pack(padx=20, pady=(0, 10))
+        box = ctk.CTkFrame(win, fg_color="#FFFFFF", corner_radius=16)
+        box.pack(padx=24, pady=4)
+        ctk.CTkLabel(box, text="", image=self._qr_popup_ctk_img).pack(padx=12, pady=12)
+
+        def _copy_link() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(GITHUB_RELEASES_LATEST_URL)
+            self.status_bar.configure(text="Enlace de descarga de Android copiado al portapapeles.", text_color=SUCCESS_GREEN)
+
+        brow = ctk.CTkFrame(win, fg_color="transparent")
+        brow.pack(fill="x", padx=24, pady=(12, 18))
+        ctk.CTkButton(brow, text="Copiar enlace", height=34, corner_radius=10, fg_color=SURFACE_ELEVATED, hover_color="#233154", text_color=ELECTRIC_BLUE, command=_copy_link).pack(side="left")
+        ctk.CTkButton(brow, text="Cerrar", width=110, height=34, corner_radius=10, fg_color=VIOLET_PRIMARY, hover_color=VIOLET_HOVER, command=win.destroy).pack(side="right")
 
     def open_large_qr_popup(self) -> None:
         if not self._last_qr_payload_json:
