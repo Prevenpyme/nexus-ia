@@ -12,18 +12,24 @@ from pathlib import Path
 from nexus_bridge.database import BridgeDatabase
 from nexus_bridge.desktop_gui import (
     build_qr_pil_image,
+    clean_markdown_to_plain_text,
     create_qr_pairing_payload,
+    delete_mobile_activity_job,
+    delete_revoked_device,
     detect_private_tunnel_info,
     discover_projects_for_gui,
     fetch_active_mobile_job,
     fetch_recent_mobile_activity,
     fetch_registered_devices,
+    format_iso_to_local,
     format_mobile_summary_for_clipboard,
     load_json_config,
+    rename_registered_device,
     resolve_project_path_for_activity,
     resolve_windows_update_from_release,
     revoke_registered_device,
     save_json_config,
+    sort_mobile_peers_first,
     toggle_project_excluded,
 )
 
@@ -251,6 +257,27 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
             toggle_project_excluded(cfg_path, "MiApp", exclude=True)
             self.assertTrue(discover_projects_for_gui(cfg_path)[0]["excluded"])
             self.assertEqual(resolve_project_path_for_activity(cfg_path, "miapp"), proj_a.resolve())
+
+            # v1.6.1: renombrar dispositivo, borrar revocado, borrar actividad, limpiar Markdown y ordenar móviles
+            self.assertTrue(rename_registered_device(cfg_path, "dev-1", "Poco F6 Emilio"))
+            self.assertEqual(fetch_registered_devices(cfg_path)[0]["name"], "Poco F6 Emilio")
+            self.assertTrue(delete_revoked_device(cfg_path, "dev-1"))
+            self.assertEqual(fetch_registered_devices(cfg_path), [])
+            self.assertTrue(delete_mobile_activity_job(cfg_path, "j-run"))
+            self.assertIsNone(fetch_active_mobile_job(cfg_path))
+
+            cleaned = clean_markdown_to_plain_text("### Título\n- **Listo** en [app.py](file:///C:/app.py) con `ok`")
+            self.assertNotIn("**", cleaned)
+            self.assertNotIn("###", cleaned)
+            self.assertNotIn("file:///", cleaned)
+            self.assertIn("• Listo en app.py con ok", cleaned)
+            self.assertEqual(len(format_iso_to_local("2026-12-23T07:00:00Z")), 16)
+
+            peers = [
+                {"hostname": "PC-WIN", "os": "windows", "ip": "100.1.1.1", "online": True},
+                {"hostname": "PocoF6", "os": "android", "ip": "100.1.1.2", "online": True},
+            ]
+            self.assertEqual(sort_mobile_peers_first(peers)[0]["hostname"], "PocoF6")
 
 
 if __name__ == "__main__":

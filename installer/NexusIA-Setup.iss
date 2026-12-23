@@ -3,7 +3,7 @@
 ; Cierra automáticamente procesos previos de Nexus IA antes de actualizar para evitar avisos de bloqueo.
 
 #define MyAppName "Nexus IA para Windows"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 #define MyAppPublisher "Nexus IA"
 #define MyAppExeName "NexusIA-Windows.exe"
 
@@ -17,7 +17,7 @@ DefaultGroupName=Nexus IA
 PrivilegesRequired=lowest
 SetupIconFile=nexus_ia.ico
 OutputDir=..\releases
-OutputBaseFilename=NexusIA-Setup-v1.6.0-Windows
+OutputBaseFilename=NexusIA-Setup-v1.6.1-Windows
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
