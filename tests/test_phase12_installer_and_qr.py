@@ -25,6 +25,7 @@ from nexus_bridge.desktop_gui import (
     format_mobile_summary_for_clipboard,
     load_json_config,
     rename_registered_device,
+    resolve_connection_visual_state,
     resolve_project_path_for_activity,
     resolve_windows_update_from_release,
     revoke_registered_device,
@@ -278,6 +279,20 @@ class TestPhase12DesktopAndQrPairing(unittest.TestCase):
                 {"hostname": "PocoF6", "os": "android", "ip": "100.1.1.2", "online": True},
             ]
             self.assertEqual(sort_mobile_peers_first(peers)[0]["hostname"], "PocoF6")
+
+            # v1.6.2: estados reales del visor gráfico Móvil <-> PC
+            ts_online = {"connected": True, "dns_name": "nexus-ia-pc.ts.net", "peers": peers}
+            st_conn, _, lbl = resolve_connection_visual_state(ts_online, True, None, [{"name": "Poco F6 Emilio", "active": True}])
+            self.assertEqual(st_conn, "connected")
+            self.assertEqual(lbl, "Poco F6 Emilio")
+
+            st_work, txt_work, _ = resolve_connection_visual_state(ts_online, True, {"project_id": "nexus-ia"}, [])
+            self.assertEqual(st_work, "working")
+            self.assertIn("nexus-ia", txt_work)
+
+            ts_no_mobile = {"connected": True, "dns_name": "nexus-ia-pc.ts.net", "peers": []}
+            self.assertEqual(resolve_connection_visual_state(ts_no_mobile, True, None, [])[0], "standby")
+            self.assertEqual(resolve_connection_visual_state(ts_online, False, None, [])[0], "disconnected")
 
 
 if __name__ == "__main__":

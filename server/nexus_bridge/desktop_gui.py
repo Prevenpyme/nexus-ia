@@ -30,6 +30,7 @@ import urllib.request
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Any
 
@@ -733,6 +734,38 @@ def sort_mobile_peers_first(peers: list[dict[str, Any]]) -> list[dict[str, Any]]
     return sorted(peers, key=_rank)
 
 
+def resolve_connection_visual_state(
+    ts_info: dict[str, Any],
+    bridge_running: bool,
+    active_job: dict[str, Any] | None,
+    registered_devices: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """Calcula el estado real del visor gráfico Móvil ↔ PC sin estados simulados."""
+    peers = list(ts_info.get("peers") or [])
+    mobile_peers = [p for p in peers if str(p.get("os") or "").lower() in ("android", "ios")]
+    online_mobile = next((p for p in mobile_peers if p.get("online")), None)
+
+    active_dev = next((d for d in (registered_devices or []) if d.get("active")), None)
+    if active_dev and active_dev.get("name"):
+        mobile_label = str(active_dev["name"])
+    elif online_mobile and online_mobile.get("hostname"):
+        mobile_label = str(online_mobile["hostname"])
+    else:
+        mobile_label = "Móvil"
+    if len(mobile_label) > 16:
+        mobile_label = mobile_label[:15] + "…"
+
+    tunnel_ok = bool(ts_info.get("connected") and ts_info.get("dns_name"))
+    if active_job is not None and bridge_running and tunnel_ok:
+        proj = str(active_job.get("project_id") or "proyecto")
+        return ("working", f"Trabajando en {proj}…", mobile_label)
+    if tunnel_ok and bridge_running and online_mobile is not None:
+        return ("connected", "Conexión privada cifrada activa", mobile_label)
+    if tunnel_ok and bridge_running:
+        return ("standby", "PC listo · Esperando al móvil", mobile_label)
+    return ("disconnected", "Conexión interrumpida", mobile_label)
+
+
 def fetch_active_mobile_job(cfg_path: Path) -> dict[str, Any] | None:
     """Devuelve el trabajo móvil actualmente en ejecución, en cola o esperando autorización."""
     try:
@@ -1020,6 +1053,10 @@ class NexusDesktopApp:
         self._qr_popup_ctk_img: Any = None
         self._logo_ctk_img: Any = None
         self._update_banner_visible: bool = False
+        self._link_canvas: tk.Canvas | None = None
+        self._link_anim_phase: float = 0.0
+        self._link_anim_after_id: str | None = None
+        self._registered_devices_cache: list[dict[str, Any]] = []
 
         self.root = ctk.CTk()
         self.root.title(f"Nexus IA para Windows v{__version__}")
@@ -1292,6 +1329,7 @@ class NexusDesktopApp:
         self.bridge_running = is_port_open("127.0.0.1", port)
         self.autostart_on = is_autostart_enabled()
         self.active_job = fetch_active_mobile_job(self.cfg_path)
+        self._registered_devices_cache = fetch_registered_devices(self.cfg_path)
 
         auth_url = str(self.ts_info.get("auth_url") or "").strip()
         if auth_url and auth_url != self._opened_auth_url:
@@ -1679,6 +1717,157 @@ class NexusDesktopApp:
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._minimize_to_tray,
         ).pack(side="right")
+
+        # Tarjeta 4: Visor animado de enlace en vivo (Móvil ↔ PC / Antigravity)
+        self._build_connection_visualizer(body)
+
+    def _build_connection_visualizer(self, parent: Any) -> None:
+        ctk = self.ctk
+        if self._link_anim_after_id is not None:
+            try:
+                self.root.after_cancel(self._link_anim_after_id)
+            except Exception:
+                pass
+            self._link_anim_after_id = None
+
+        card = ctk.CTkFrame(parent, fg_color=SURFACE_CARD, corner_radius=16, border_width=1, border_color=BORDER_SUBTLE)
+        card.pack(fill="both", expand=True, pady=(10, 0))
+
+        canvas = tk.Canvas(card, height=118, bg=SURFACE_CARD, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True, padx=14, pady=8)
+        self._link_canvas = canvas
+        self._animate_connection_visualizer()
+
+    def _animate_connection_visualizer(self) -> None:
+        canvas = self._link_canvas
+        if canvas is None or self._current_view != "Inicio":
+            self._link_anim_after_id = None
+            return
+        try:
+            if not canvas.winfo_exists():
+                self._link_anim_after_id = None
+                return
+        except Exception:
+            self._link_anim_after_id = None
+            return
+
+        # Pausar completamente el dibujado cuando la ventana está minimizada a la bandeja (0 % CPU)
+        if not self.root.winfo_viewable():
+            self._link_anim_after_id = self.root.after(600, self._animate_connection_visualizer)
+            return
+
+        w = max(560, canvas.winfo_width())
+        h = max(110, canvas.winfo_height())
+        cy = h // 2 - 6
+        left_x = 76
+        right_x = w - 82
+
+        state_key, status_txt, mobile_lbl = resolve_connection_visual_state(
+            self.ts_info,
+            self.bridge_running,
+            self.active_job,
+            self._registered_devices_cache,
+        )
+
+        canvas.delete("all")
+
+        # Colores según estado real
+        if state_key == "connected":
+            accent = SUCCESS_GREEN
+            glow = "#34D399"
+            rail = "#0E3A2D"
+            speed = 0.022
+        elif state_key == "working":
+            accent = ELECTRIC_BLUE
+            glow = "#7DD3FC"
+            rail = "#143454"
+            speed = 0.036
+        elif state_key == "standby":
+            accent = WARNING_AMBER
+            glow = "#FCD34D"
+            rail = "#3B2D12"
+            speed = 0.0
+        else:
+            accent = DANGER_RED
+            glow = "#FCA5A5"
+            rail = "#3B151B"
+            speed = 0.0
+
+        # ── 1. Túnel central entre Móvil y PC ──
+        tx1 = left_x + 34
+        tx2 = right_x - 38
+        if state_key in ("connected", "working"):
+            # Raíl suave de fondo
+            canvas.create_line(tx1, cy, tx2, cy, fill=rail, width=6, capstyle=tk.ROUND)
+            canvas.create_line(tx1, cy, tx2, cy, fill=accent, width=2, capstyle=tk.ROUND)
+
+            # Haz luminoso viajando de izquierda (móvil) a derecha (PC)
+            span = tx2 - tx1
+            px = tx1 + span * (self._link_anim_phase % 1.0)
+            beam_len = 52
+            bx1 = max(tx1, px - beam_len)
+            bx2 = min(tx2, px + 8)
+            if bx2 > bx1:
+                canvas.create_line(bx1, cy, bx2, cy, fill=accent, width=5, capstyle=tk.ROUND)
+                canvas.create_line(max(tx1, px - 22), cy, bx2, cy, fill=glow, width=3, capstyle=tk.ROUND)
+            canvas.create_oval(px - 4, cy - 4, px + 4, cy + 4, fill="#FFFFFF", outline=glow, width=2)
+
+            # Segundo pulso de vuelta (PC -> móvil) cuando hay trabajo activo
+            if state_key == "working":
+                rx = tx2 - span * ((self._link_anim_phase + 0.5) % 1.0)
+                canvas.create_line(
+                    max(tx1, rx - 6),
+                    cy,
+                    min(tx2, rx + 36),
+                    cy,
+                    fill=VIOLET_BRIGHT,
+                    width=3,
+                    capstyle=tk.ROUND,
+                )
+                canvas.create_oval(rx - 3, cy - 3, rx + 3, cy + 3, fill="#FFFFFF", outline=VIOLET_PRIMARY, width=2)
+        elif state_key == "standby":
+            canvas.create_line(tx1, cy, tx2, cy, fill=accent, width=2, dash=(6, 6))
+        else:
+            mid = (tx1 + tx2) // 2
+            canvas.create_line(tx1, cy, mid - 14, cy, fill=accent, width=2, dash=(4, 4))
+            canvas.create_line(mid + 14, cy, tx2, cy, fill=accent, width=2, dash=(4, 4))
+            canvas.create_oval(mid - 11, cy - 11, mid + 11, cy + 11, fill=rail, outline=accent, width=2)
+            canvas.create_text(mid, cy, text="✕", fill=glow, font=("Segoe UI", 9, "bold"))
+
+        # Texto de estado centrado debajo del túnel
+        canvas.create_text(
+            (tx1 + tx2) // 2,
+            cy + 26,
+            text=status_txt,
+            fill=accent if state_key != "standby" else TEXT_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        # ── 2. Icono izquierdo: Móvil ──
+        m_border = accent if state_key in ("connected", "working") else TEXT_MUTED
+        canvas.create_oval(left_x - 28, cy - 28, left_x + 28, cy + 28, fill=SURFACE_ELEVATED, outline=m_border, width=2)
+        # Silueta de smartphone
+        canvas.create_rectangle(left_x - 10, cy - 16, left_x + 10, cy + 16, fill=BG_DARK, outline=TEXT_PRIMARY, width=2)
+        canvas.create_line(left_x - 4, cy + 12, left_x + 4, cy + 12, fill=m_border, width=2)
+        canvas.create_oval(left_x + 16, cy - 22, left_x + 26, cy - 12, fill=m_border, outline=SURFACE_CARD, width=2)
+        canvas.create_text(left_x, cy + 40, text=mobile_lbl, fill=TEXT_PRIMARY, font=("Segoe UI", 9, "bold"))
+
+        # ── 3. Icono derecho: PC / Antigravity ──
+        pc_border = VIOLET_BRIGHT if state_key in ("connected", "working", "standby") else DANGER_RED
+        canvas.create_oval(right_x - 28, cy - 28, right_x + 28, cy + 28, fill=SURFACE_ELEVATED, outline=pc_border, width=2)
+        # Silueta de monitor + base
+        canvas.create_rectangle(right_x - 16, cy - 13, right_x + 16, cy + 8, fill=BG_DARK, outline=TEXT_PRIMARY, width=2)
+        canvas.create_line(right_x, cy + 8, right_x, cy + 14, fill=TEXT_PRIMARY, width=2)
+        canvas.create_line(right_x - 9, cy + 14, right_x + 9, cy + 14, fill=pc_border, width=2)
+        # Punto luminoso dentro de pantalla (Antigravity)
+        canvas.create_oval(right_x - 4, cy - 6, right_x + 4, cy + 2, fill=ELECTRIC_BLUE if state_key != "disconnected" else DANGER_RED, outline="")
+        canvas.create_text(right_x, cy + 40, text="PC · Antigravity", fill=TEXT_PRIMARY, font=("Segoe UI", 9, "bold"))
+
+        if speed > 0.0:
+            self._link_anim_phase = (self._link_anim_phase + speed) % 1.0
+            self._link_anim_after_id = self.root.after(45, self._animate_connection_visualizer)
+        else:
+            self._link_anim_after_id = self.root.after(800, self._animate_connection_visualizer)
 
     def _status_row(
         self,
