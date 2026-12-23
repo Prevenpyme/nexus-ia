@@ -58,6 +58,7 @@ data class NexusUiState(
     val pendingApprovals: List<ApprovalDto> = emptyList(),
     val instructionDraft: String = "",
     val instructionInputSource: String = "text",
+    val pendingAttachments: List<PendingChatImage> = emptyList(),
     val pendingClientRequestId: String? = null,
     val selectedModel: String? = null,
     val selectedMode: String = "default",
@@ -120,6 +121,14 @@ data class NexusUiState(
             lastError = lastError,
         )
 }
+
+data class PendingChatImage(
+    val id: String,
+    val filename: String,
+    val mimeType: String,
+    val dataBase64: String,
+    val previewBytes: ByteArray,
+)
 
 data class ExplorerUiState(
     val projectId: String? = null,

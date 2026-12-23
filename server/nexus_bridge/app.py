@@ -16,6 +16,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from . import __version__
+from .attachments import (
+    AttachmentValidationError,
+    augment_instruction_with_attachments,
+    save_validated_image_attachments,
+)
 from .backends import AcpBackend, AgentBackend, HeadlessStreamBackend
 from .cloudflare_auth import AuthRateLimiter, CloudflareAccessVerifier, CloudflareAuthError
 from .config import BridgeConfig
@@ -781,9 +786,23 @@ def create_app(config: BridgeConfig, backend: AgentBackend | None = None) -> Fas
         actor: str = Depends(require_auth),
     ) -> InstructionAcceptedResponse:
         try:
+            prompt_text = body.text
+            display_text: str | None = None
+            if body.attachments:
+                conv = await orchestrator.get_conversation(conversation_id)
+                project = orchestrator._resolve_authorized_project(conv["project_id"])
+                try:
+                    saved_atts = save_validated_image_attachments(project.path, body.attachments)
+                except AttachmentValidationError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={"error": "invalid_attachment", "message": str(exc)},
+                    ) from exc
+                prompt_text, display_text = augment_instruction_with_attachments(body.text, saved_atts)
+
             job, deduplicated, queued = await orchestrator.submit_instruction(
                 conversation_id,
-                body.text,
+                prompt_text,
                 client_request_id=body.client_request_id,
                 input_source=body.input_source,
                 model=body.model,
@@ -792,6 +811,7 @@ def create_app(config: BridgeConfig, backend: AgentBackend | None = None) -> Fas
                 enqueue_if_busy=body.enqueue_if_busy,
                 allow_despite_activity_warning=body.allow_despite_activity_warning,
                 actor=actor,
+                display_text=display_text,
             )
             return InstructionAcceptedResponse(job=JobOut(**job), deduplicated=deduplicated, queued=queued)
         except BridgeError as exc:

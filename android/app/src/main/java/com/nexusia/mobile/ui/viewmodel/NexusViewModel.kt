@@ -3,6 +3,8 @@ package com.nexusia.mobile.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import android.util.Base64
+import com.nexusia.mobile.data.model.ImageAttachmentDto
 import com.nexusia.mobile.data.model.ApprovalDto
 import com.nexusia.mobile.data.model.BridgeEventDto
 import com.nexusia.mobile.data.model.BridgeFailure
@@ -1013,6 +1015,38 @@ class NexusViewModel(
         }
     }
 
+    fun addChatImageAttachment(filename: String, mimeType: String, rawBytes: ByteArray) {
+        if (rawBytes.isEmpty()) return
+        if (rawBytes.size > 6 * 1024 * 1024) {
+            _uiState.update {
+                it.copy(infoBanner = "La imagen supera el límite máximo de 6 MB.")
+            }
+            return
+        }
+        val current = _uiState.value.pendingAttachments
+        if (current.size >= 3) {
+            _uiState.update {
+                it.copy(infoBanner = "Puedes adjuntar hasta 3 imágenes por mensaje.")
+            }
+            return
+        }
+        val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+        val item = PendingChatImage(
+            id = UUID.randomUUID().toString(),
+            filename = filename.ifBlank { "captura.jpg" },
+            mimeType = mimeType,
+            dataBase64 = b64,
+            previewBytes = rawBytes,
+        )
+        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + item) }
+    }
+
+    fun removeChatImageAttachment(attachmentId: String) {
+        _uiState.update {
+            it.copy(pendingAttachments = it.pendingAttachments.filterNot { att -> att.id == attachmentId })
+        }
+    }
+
     fun sendInstruction(
         inputSourceOverride: String? = null,
         enqueueIfBusy: Boolean = false,
@@ -1020,8 +1054,13 @@ class NexusViewModel(
     ) {
         viewModelScope.launch {
             val (url, token) = currentCredentials() ?: return@launch
-            val text = _uiState.value.instructionDraft.trim()
-            if (text.isBlank()) return@launch
+            val pendingAtts = _uiState.value.pendingAttachments
+            val rawText = _uiState.value.instructionDraft.trim()
+            val text = when {
+                rawText.isNotBlank() -> rawText
+                pendingAtts.isNotEmpty() -> "Analiza la imagen adjunta."
+                else -> return@launch
+            }
             val effectiveSource = inputSourceOverride ?: _uiState.value.instructionInputSource
 
             var convId = _uiState.value.activeConversationId
@@ -1080,6 +1119,13 @@ class NexusViewModel(
                     mode = _uiState.value.selectedMode,
                     reasoningEffort = _uiState.value.selectedReasoningEffort,
                     enqueueIfBusy = enqueueIfBusy,
+                    attachments = pendingAtts.map {
+                        ImageAttachmentDto(
+                            filename = it.filename,
+                            mimeType = it.mimeType,
+                            dataBase64 = it.dataBase64,
+                        )
+                    },
                 )
                 credentialStore.clearPendingInstruction()
                 voiceController.clearRecognizedState()
@@ -1090,6 +1136,7 @@ class NexusViewModel(
                         isSendingInstruction = false,
                         instructionDraft = "",
                         instructionInputSource = "text",
+                        pendingAttachments = emptyList(),
                         pendingClientRequestId = null,
                         pendingDictionarySuggestion = null,
                         liveStreamingText = if (accepted.queued) it.liveStreamingText else "",

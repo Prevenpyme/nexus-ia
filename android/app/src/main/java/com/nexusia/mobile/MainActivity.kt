@@ -3,13 +3,17 @@ package com.nexusia.mobile
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import java.io.ByteArrayOutputStream
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -682,6 +686,43 @@ private fun NexusMobileApp(
                 }
 
                 composable(NexusRoute.CONVERSATION.route) {
+                    val attachmentScope = rememberCoroutineScope()
+                    val photoPickerLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.PickVisualMedia(),
+                    ) { uri ->
+                        if (uri != null) {
+                            attachmentScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching {
+                                    val rawStream = context.contentResolver.openInputStream(uri) ?: return@runCatching
+                                    val decoded = rawStream.use { BitmapFactory.decodeStream(it) } ?: return@runCatching
+                                    val maxSide = 1600
+                                    val w = decoded.width
+                                    val h = decoded.height
+                                    val scaled = if (w > maxSide || h > maxSide) {
+                                        val ratio = minOf(maxSide.toFloat() / w, maxSide.toFloat() / h)
+                                        Bitmap.createScaledBitmap(
+                                            decoded,
+                                            (w * ratio).toInt().coerceAtLeast(1),
+                                            (h * ratio).toInt().coerceAtLeast(1),
+                                            true,
+                                        )
+                                    } else {
+                                        decoded
+                                    }
+                                    val baos = ByteArrayOutputStream()
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+                                    val bytes = baos.toByteArray()
+                                    if (scaled !== decoded) scaled.recycle()
+                                    decoded.recycle()
+                                    val name = "captura_${System.currentTimeMillis() % 100000}.jpg"
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        viewModel.addChatImageAttachment(name, "image/jpeg", bytes)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     ConversationScreen(
                         state = state,
                         onInstructionChange = viewModel::onInstructionDraftChanged,
@@ -694,6 +735,12 @@ private fun NexusMobileApp(
                         onRejectApproval = { viewModel.decideApproval(it, allowOnce = false) },
                         onSpeakMessage = viewModel::speakMessage,
                         onStopSpeaking = viewModel::stopSpeaking,
+                        onAttachImageTapped = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onRemoveAttachment = viewModel::removeChatImageAttachment,
                     )
                 }
 

@@ -130,6 +130,12 @@ class DiscoverAcpConversationsResponse(BaseModel):
     desktop_notice: str
 
 
+class ImageAttachmentIn(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=180)
+    mime_type: Literal["image/png", "image/jpeg", "image/webp"] = "image/jpeg"
+    data_base64: str = Field(..., min_length=16, max_length=8_500_000)
+
+
 class SendInstructionRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=32000)
     client_request_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -139,6 +145,7 @@ class SendInstructionRequest(BaseModel):
     reasoning_effort: ALLOWED_REASONING_EFFORTS | None = None
     enqueue_if_busy: bool = False
     allow_despite_activity_warning: bool = False
+    attachments: list[ImageAttachmentIn] = Field(default_factory=list, max_length=3)
 
 
 class JobOut(BaseModel):

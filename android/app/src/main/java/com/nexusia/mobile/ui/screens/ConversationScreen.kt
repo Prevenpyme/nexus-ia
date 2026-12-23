@@ -1,7 +1,11 @@
 package com.nexusia.mobile.ui.screens
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,13 +22,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Mic
@@ -54,7 +61,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -78,6 +88,8 @@ fun ConversationScreen(
     onRejectApproval: (String) -> Unit,
     onSpeakMessage: (String, Long) -> Unit,
     onStopSpeaking: () -> Unit,
+    onAttachImageTapped: () -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     val isWorking = state.isSendingInstruction || state.activeConversationJob != null
@@ -297,7 +309,58 @@ fun ConversationScreen(
             }
         }
 
-        // Compositor inferior con acceso directo a micrófono + enviar
+        // Miniaturas de imágenes adjuntas pendientes antes de enviar
+        if (state.pendingAttachments.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                state.pendingAttachments.forEach { att ->
+                    val bmp = remember(att.id) {
+                        BitmapFactory.decodeByteArray(att.previewBytes, 0, att.previewBytes.size)?.asImageBitmap()
+                    }
+                    Box(modifier = Modifier.size(62.dp)) {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = NexusColors.SurfaceElevated,
+                            border = BorderStroke(1.dp, NexusColors.ElectricBlue.copy(alpha = 0.7f)),
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = att.filename,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(2.dp)
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xCC0B1020))
+                                .clickable { onRemoveAttachment(att.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Quitar imagen",
+                                tint = Color.White,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compositor inferior con acceso directo a micrófono + caja con icono de clip + enviar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom,
@@ -334,6 +397,15 @@ fun ConversationScreen(
                         color = NexusColors.TextMuted,
                     )
                 },
+                trailingIcon = {
+                    IconButton(onClick = onAttachImageTapped) {
+                        Icon(
+                            imageVector = Icons.Outlined.AttachFile,
+                            contentDescription = "Adjuntar captura o foto",
+                            tint = if (state.pendingAttachments.isNotEmpty()) NexusColors.ElectricBlue else NexusColors.TextMuted,
+                        )
+                    }
+                },
                 shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = NexusColors.ElectricBlue,
@@ -343,9 +415,10 @@ fun ConversationScreen(
                 ),
             )
             val busy = state.isSendingInstruction || state.activeConversationJob != null
+            val hasPayload = state.instructionDraft.isNotBlank() || state.pendingAttachments.isNotEmpty()
             Button(
                 onClick = onSendInstruction,
-                enabled = state.isConfigured && state.instructionDraft.isNotBlank() && !busy,
+                enabled = state.isConfigured && hasPayload && !busy,
                 modifier = Modifier.height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = NexusColors.VioletPrimary),

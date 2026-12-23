@@ -41,6 +41,7 @@ import com.nexusia.mobile.data.model.QueueReorderRequestDto
 import com.nexusia.mobile.data.model.QueueStateDto
 import com.nexusia.mobile.data.model.RedeemProvisioningRequestDto
 import com.nexusia.mobile.data.model.RedeemProvisioningResponseDto
+import com.nexusia.mobile.data.model.ImageAttachmentDto
 import com.nexusia.mobile.data.model.SendInstructionRequestDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -332,6 +333,7 @@ class BridgeRestClient(
         reasoningEffort: String? = null,
         enqueueIfBusy: Boolean = false,
         allowDespiteActivityWarning: Boolean = false,
+        attachments: List<ImageAttachmentDto> = emptyList(),
     ): InstructionAcceptedDto {
         val payload = json.encodeToString(
             SendInstructionRequestDto(
@@ -343,6 +345,7 @@ class BridgeRestClient(
                 reasoningEffort = reasoningEffort,
                 enqueueIfBusy = enqueueIfBusy,
                 allowDespiteActivityWarning = allowDespiteActivityWarning,
+                attachments = attachments,
             )
         )
         return executePost(

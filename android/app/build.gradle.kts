@@ -13,8 +13,8 @@ android {
         applicationId = "com.nexusia.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "1.6.3"
+        versionCode = 22
+        versionName = "1.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

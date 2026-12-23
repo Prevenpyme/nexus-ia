@@ -132,6 +132,13 @@ data class DiscoverAcpConversationsDto(
 )
 
 @Serializable
+data class ImageAttachmentDto(
+    val filename: String,
+    @SerialName("mime_type") val mimeType: String = "image/jpeg",
+    @SerialName("data_base64") val dataBase64: String,
+)
+
+@Serializable
 data class SendInstructionRequestDto(
     val text: String,
     @SerialName("client_request_id") val clientRequestId: String,
@@ -141,6 +148,7 @@ data class SendInstructionRequestDto(
     @SerialName("reasoning_effort") val reasoningEffort: String? = null,
     @SerialName("enqueue_if_busy") val enqueueIfBusy: Boolean = false,
     @SerialName("allow_despite_activity_warning") val allowDespiteActivityWarning: Boolean = false,
+    val attachments: List<ImageAttachmentDto> = emptyList(),
 )
 
 @Serializable
